@@ -1289,6 +1289,14 @@ fn write_streamed_row(out: &mut std::io::BufWriter<std::io::StdoutLock>, row: &s
 /// Receive per-file hit batches from the walk thread. Text mode applies
 /// the sort-or-stream deadline; JSON/--group drain everything because
 /// their totals are part of the payload and rows cannot go out early.
+/// True when a walker error means "could not read this entry"
+/// (permission denied). Other walk errors (loops, bad globs) are not
+/// unreadable directories and are not counted.
+fn is_unreadable(err: &ignore::Error) -> bool {
+    err.io_error()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 fn collect_hits(
     rx: mpsc::Receiver<Vec<GrepHit>>,
     opts: CollectOpts,
@@ -1540,6 +1548,9 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
 
     let hit_counter = AtomicUsize::new(0);
     let file_counter = AtomicUsize::new(0);
+    // Walk errors on unreadable directories (N2): the walker yields them
+    // as Err entries, which used to be silently dropped.
+    let unreadable_dirs = AtomicUsize::new(0);
     let stop = std::sync::atomic::AtomicBool::new(false);
 
     let threads = std::thread::available_parallelism()
@@ -1586,6 +1597,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                 let hits_tx = &hits_tx;
                 let hit_counter = &hit_counter;
                 let file_counter = &file_counter;
+                let unreadable_dirs = &unreadable_dirs;
                 let stop = &stop;
                 let candidate_paths = &candidate_paths;
                 let bigram_idx = &bigram_idx;
@@ -1613,8 +1625,14 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                     if stop.load(Ordering::Relaxed) {
                         return ignore::WalkState::Quit;
                     }
-                    let Ok(e) = entry else {
-                        return ignore::WalkState::Continue;
+                    let e = match entry {
+                        Ok(e) => e,
+                        Err(err) => {
+                            if is_unreadable(&err) {
+                                unreadable_dirs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return ignore::WalkState::Continue;
+                        }
                     };
                     if !e.file_type().is_some_and(|t| t.is_file()) {
                         return ignore::WalkState::Continue;
@@ -1847,6 +1865,21 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             &file_counter,
         );
         let _ = walk.join();
+        // Honesty note (N2): unreadable directories are skipped, not
+        // searched — say so on stderr instead of silently reporting
+        // "[no matches]". Exit code and stdout are unchanged.
+        let skipped = unreadable_dirs.load(Ordering::Relaxed);
+        if skipped > 0 {
+            eprintln!(
+                "warning: skipped {} unreadable {} (permission denied)",
+                skipped,
+                if skipped == 1 {
+                    "directory"
+                } else {
+                    "directories"
+                }
+            );
+        }
         out
     });
 
@@ -2797,5 +2830,26 @@ mod tests {
             stream_match_literal(&path, b"needle", false, true),
             Some(true)
         );
+    }
+
+    #[test]
+    fn unreadable_classifier_counts_only_permission_denied() {
+        let denied = ignore::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Permission denied",
+        ));
+        assert!(is_unreadable(&denied));
+        // The walker wraps I/O errors in WithPath.
+        let wrapped = ignore::Error::WithPath {
+            path: PathBuf::from("/x/no_perm"),
+            err: Box::new(denied),
+        };
+        assert!(is_unreadable(&wrapped));
+        let missing = ignore::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not found",
+        ));
+        assert!(!is_unreadable(&missing));
+        assert!(!is_unreadable(&ignore::Error::InvalidDefinition));
     }
 }

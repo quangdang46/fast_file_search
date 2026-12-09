@@ -75,7 +75,7 @@ struct ImpactOutput {
 
 pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let engine = crate::cache::load_or_build_engine(&root_canon);
+    let engine = crate::cache::load_or_build_engine_readonly(&root_canon);
 
     let files = CandidateFile::collect(&root_canon);
     let candidates = files.as_slice();

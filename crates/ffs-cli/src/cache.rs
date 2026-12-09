@@ -193,40 +193,33 @@ impl CacheDir {
     }
 }
 
-/// Best-effort: build an `Engine` for `root`, reusing the on-disk symbol
-/// index when fresh and rebuilding it (plus rewriting the cache) on miss.
+/// Build an `Engine` for `root`, reusing the on-disk symbol index when
+/// fresh and rebuilding it in memory on miss — without ever creating or
+/// rewriting `<root>/.ffs/` (N5). Lookup commands (`symbol`, `callers`,
+/// `refs`, ...) use this so a query cannot pollute a tree the user never
+/// asked to index. Run `ffs index` once to warm the cache; a fresh cache
+/// on disk is still loaded when present.
 ///
 /// The bloom + outline caches always start empty and rebuild lazily on
 /// demand, since the heavy cost being amortized is the tree-sitter parse.
-pub fn load_or_build_engine(root: &Path) -> Engine {
+pub fn load_or_build_engine_readonly(root: &Path) -> Engine {
     let cache = CacheDir::at(root);
     if let Some(idx) = cache.load_symbol_index(root) {
         // The file-count/git-HEAD tolerance check above only proves the cache
         // is *plausibly* fresh — ordinary edits inside an unchanged file
         // count never invalidate it. Always run the mtime-aware refresh so
         // modified/deleted/added files are picked up; it is a no-op (single
-        // walk + stat per file) when nothing changed. The cache payload is
-        // rewritten only when refresh actually changed the index.
-        if refresh_symbol_index(&idx, root) {
-            if let Err(e) = cache.write_symbol_index(&idx, root) {
-                eprintln!("warning: failed to write symbol cache: {}", e);
-            }
-        }
+        // walk + stat per file) when nothing changed.
+        refresh_symbol_index(&idx, root);
         return Engine::with_symbols(EngineConfig::default(), Arc::new(idx));
     }
     if let Some(idx) = cache.load_symbol_index_stale(root) {
         // Stale but readable — re-parse only the files that changed.
         refresh_symbol_index(&idx, root);
-        if let Err(e) = cache.write_symbol_index(&idx, root) {
-            eprintln!("warning: failed to write symbol cache: {}", e);
-        }
         return Engine::with_symbols(EngineConfig::default(), Arc::new(idx));
     }
     let engine = Engine::default();
     engine.index(root);
-    if let Err(e) = cache.write_symbol_index(&engine.handles.symbols, root) {
-        eprintln!("warning: failed to write symbol cache: {}", e);
-    }
     engine
 }
 
@@ -387,22 +380,23 @@ mod tests {
     }
 
     #[test]
-    fn load_or_build_engine_writes_cache_on_miss() {
+    fn load_or_build_engine_readonly_does_not_write_cache() {
+        // N5: a read-only query must not create `<root>/.ffs/`.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
 
-        // Cold: no cache yet.
-        let engine = load_or_build_engine(dir.path());
+        let engine = load_or_build_engine_readonly(dir.path());
         assert_eq!(engine.handles.symbols.lookup_exact("alpha").len(), 1);
+        assert!(
+            !dir.path().join(".ffs").exists(),
+            "read-only query must not create .ffs/"
+        );
 
-        // Cache file should now exist.
-        let cache = CacheDir::at(dir.path());
-        assert!(cache.symbol_path().exists());
-
-        // Warm: re-running should hit the cache (no panic, same answer).
-        let engine = load_or_build_engine(dir.path());
+        // A second read-only call still returns correct results (in-memory
+        // rebuild) and still writes nothing.
+        let engine = load_or_build_engine_readonly(dir.path());
         assert_eq!(engine.handles.symbols.lookup_exact("alpha").len(), 1);
-        let _ = SystemTime::now();
+        assert!(!dir.path().join(".ffs").exists());
     }
 
     #[test]
@@ -429,7 +423,7 @@ mod tests {
 
         // Build initial index covering both files.
         let cache = CacheDir::at(dir.path());
-        let engine = load_or_build_engine(dir.path());
+        let engine = load_or_build_engine_readonly(dir.path());
         assert_eq!(engine.handles.symbols.lookup_exact("from_a").len(), 1);
         assert_eq!(engine.handles.symbols.lookup_exact("from_b").len(), 1);
 
@@ -445,7 +439,7 @@ mod tests {
         std::fs::write(dir.path().join(".git/HEAD"), "deadbeef\n").unwrap();
 
         // Should hit the stale-load + refresh branch.
-        let engine = load_or_build_engine(dir.path());
+        let engine = load_or_build_engine_readonly(dir.path());
         let symbols = &engine.handles.symbols;
         assert!(
             symbols.lookup_exact("from_a").is_empty(),
@@ -458,8 +452,9 @@ mod tests {
         assert_eq!(symbols.lookup_exact("from_b_v2").len(), 1);
         assert_eq!(symbols.lookup_exact("from_c").len(), 1);
 
-        // Cache file should be present (rewritten by refresh path).
-        assert!(cache.symbol_path().exists());
+        // The refresh path never writes the cache (N5): no `.ffs/`
+        // may appear from a read-only load.
+        assert!(!cache.symbol_path().exists());
     }
 
     #[test]
@@ -470,7 +465,7 @@ mod tests {
         std::fs::write(&stable, "fn alpha() {}\n").unwrap();
         std::fs::write(&touched, "fn beta() {}\n").unwrap();
 
-        let engine = load_or_build_engine(dir.path());
+        let engine = load_or_build_engine_readonly(dir.path());
         let stable_mtime = engine.handles.symbols.mtime_for(&stable);
         assert!(stable_mtime.is_some());
 
@@ -480,7 +475,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "deadbeef\n").unwrap();
 
-        let engine = load_or_build_engine(dir.path());
+        let engine = load_or_build_engine_readonly(dir.path());
         // stable.rs's mtime should be unchanged in the index (no re-parse).
         assert_eq!(engine.handles.symbols.mtime_for(&stable), stable_mtime);
         assert_eq!(engine.handles.symbols.lookup_exact("alpha").len(), 1);
