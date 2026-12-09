@@ -38,10 +38,38 @@ const BINARY_PROBE_LEN: usize = 512;
 /// rejection, matching rg.
 ///
 /// Small files still cost one open + one read: the probe buffer is grown into
-/// the full content rather than read twice.
-fn read_for_search(path: &Path, search_text: bool) -> std::io::Result<Option<Vec<u8>>> {
+/// the full content rather than read twice. Large files are memory-mapped
+/// instead of copied (same policy as `ffs_search::FileContent` loads:
+/// Unix only, past 256 KiB; Windows reads, since mmap holds the handle and
+/// blocks editors from saving). Any mmap failure falls back to the read path.
+fn read_for_search(
+    path: &Path,
+    search_text: bool,
+) -> std::io::Result<Option<ffs_search::FileContent>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len >= 256 * 1024 {
+            if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                let probe = &mmap[..mmap.len().min(BINARY_PROBE_LEN)];
+                if probe.contains(&0u8) {
+                    if ffs_search::bom::decode_utf16(probe).is_some() {
+                        if let Some(text) = ffs_search::bom::decode_utf16(&mmap) {
+                            return Ok(Some(ffs_search::FileContent::Buffer(text.into_bytes())));
+                        }
+                    }
+                    if !search_text {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(ffs_search::FileContent::Mmap(mmap)));
+            }
+            // mmap failed (e.g. special file): fall through to the read path.
+        }
+    }
 
     // Leading probe — decides binaries before the size of the file matters.
     let mut buf = vec![0u8; BINARY_PROBE_LEN];
@@ -63,19 +91,21 @@ fn read_for_search(path: &Path, search_text: bool) -> std::io::Result<Option<Vec
         // transcode attempt runs whether or not `search_text` is set.
         if ffs_search::bom::decode_utf16(&buf).is_some() {
             file.read_to_end(&mut buf)?;
-            return Ok(ffs_search::bom::decode_utf16(&buf).map(String::into_bytes));
+            return Ok(ffs_search::bom::decode_utf16(&buf)
+                .map(String::into_bytes)
+                .map(ffs_search::FileContent::Buffer));
         }
         if !search_text {
             return Ok(None);
         }
     }
     if filled < BINARY_PROBE_LEN {
-        return Ok(Some(buf)); // probe already consumed the whole file
+        return Ok(Some(ffs_search::FileContent::Buffer(buf))); // probe already consumed the whole file
     }
 
     // Larger text file: continue from where the probe stopped.
     file.read_to_end(&mut buf)?;
-    Ok(Some(buf))
+    Ok(Some(ffs_search::FileContent::Buffer(buf)))
 }
 
 /// Probe-only read for the `-l` fast path: fetch the leading chunk and decide
@@ -96,7 +126,10 @@ fn read_for_search(path: &Path, search_text: bool) -> std::io::Result<Option<Vec
 /// EOF, and would be misreported as partial. The old comment called that
 /// "redundant but harmless"; it is not harmless, because the caller trusts
 /// `whole_file == true` to answer *negatively* from the prefix alone.
-fn read_prefix(path: &Path, search_text: bool) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+fn read_prefix(
+    path: &Path,
+    search_text: bool,
+) -> std::io::Result<Option<(ffs_search::FileContent, bool)>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut buf = vec![0u8; BINARY_PROBE_LEN];
@@ -134,7 +167,7 @@ fn read_prefix(path: &Path, search_text: bool) -> std::io::Result<Option<(Vec<u8
             _ => false,
         }
     };
-    Ok(Some((buf, whole_file)))
+    Ok(Some((ffs_search::FileContent::Buffer(buf), whole_file)))
 }
 
 /// Push a path-only hit (-l / --files-without-match) with the shared
@@ -924,51 +957,293 @@ impl Iterator for CaseInsensitiveLiteralIter<'_> {
     }
 }
 
-/// Precomputed newline index for O(log n) byte-to-line mapping.
-///
-/// Builds once per file; each lookup is a binary search over sorted
-/// newline positions — critical for hit-dense patterns.
-struct NewlineIndex {
-    /// Byte offsets of each `\n` in the haystack, sorted ascending.
-    positions: Vec<usize>,
+// Line numbers for matches arriving in ascending offset order.
+//
+// `Matcher::find_iter` yields matches in offset order (memmem, the
+// case-insensitive iterator and the regex engine are all monotonic),
+// so one forward memchr scan between consecutive matches counts every
+// newline exactly once. No 8-bytes-per-line index (3.7M lines on a
+// 200MB file is ~30MB) and no index build at all on no-match files.
+// A match starting exactly on `\n` belongs to the next line, same as
+// the old binary-search index.
+struct LineTracker {
+    base_line: u32,
+    line: u32,
+    line_start: usize,
+    scanned_to: usize,
 }
 
-impl NewlineIndex {
-    fn build(haystack: &[u8]) -> Self {
-        let positions: Vec<usize> = memchr::memchr_iter(b'\n', haystack).collect();
-        Self { positions }
+impl LineTracker {
+    fn new(base_line: u32) -> Self {
+        Self {
+            base_line,
+            line: base_line,
+            line_start: 0,
+            scanned_to: 0,
+        }
     }
 
-    /// Map a byte offset to `(1-based line number, byte offset of line
-    /// start)`. Binary search only — no scan of the line itself, so this
-    /// stays O(log n) even on a 50 MB single line. Callers that also need
-    /// the line bytes must resolve them once per distinct line via
-    /// [`NewlineIndex::line_slice`], never once per match.
-    fn line_at(&self, offset: usize) -> (u32, usize) {
-        // Binary search: find the last newline position <= offset.
-        // The number of newlines before `offset` gives us the 0-based line index.
-        let idx = match self.positions.binary_search(&offset) {
-            Ok(i) => i + 1, // offset lands exactly on a newline -> next line
-            Err(i) => i,    // i is the insertion point = count of newlines before offset
-        };
-        let line = (idx + 1) as u32;
-        let line_start = if idx == 0 {
-            0
+    // Map a byte offset to `(1-based line number, byte offset of line
+    // start)` within `haystack`. Offsets must be non-decreasing; an
+    // out-of-order offset (only zero-width regex matches can do this)
+    // recounts from the start, which is rare but still correct.
+    fn line_at(&mut self, haystack: &[u8], offset: usize) -> (u32, usize) {
+        if offset + 1 < self.scanned_to {
+            *self = Self::new(self.base_line);
+        }
+        let end = (offset + 1).min(haystack.len());
+        let mut last_nl = None;
+        let mut count = 0u32;
+        for pos in memchr::memchr_iter(b'\n', &haystack[self.scanned_to..end]) {
+            count += 1;
+            last_nl = Some(self.scanned_to + pos);
+        }
+        self.line += count;
+        if let Some(p) = last_nl {
+            self.line_start = p + 1;
+        }
+        self.scanned_to = end;
+        (self.line, self.line_start)
+    }
+}
+
+// Bytes of the line starting at `line_start` (up to the next newline
+// or EOF). One SIMD scan per call — call once per distinct line.
+fn line_slice(haystack: &[u8], line_start: usize) -> &[u8] {
+    let line_end = memchr::memchr(b'\n', &haystack[line_start..])
+        .map(|p| line_start + p)
+        .unwrap_or(haystack.len());
+    &haystack[line_start..line_end]
+}
+
+// Match range within a display row's text, mirroring the old BTreeMap
+// merge exactly: a multiline match spans `(0, escaped span length)`;
+// a normal match clamps to the row text length.
+fn range_for(
+    content: &[u8],
+    text_len: u32,
+    off: usize,
+    end: usize,
+    line_start: usize,
+    multiline: bool,
+) -> Option<(u32, u32)> {
+    if multiline {
+        let span = &content[off..end];
+        let n = String::from_utf8_lossy(span).len() + memchr::memchr_iter(b'\n', span).count();
+        if n == 0 {
+            None
         } else {
-            self.positions[idx - 1] + 1
-        };
-        (line, line_start)
+            Some((0, n as u32))
+        }
+    } else {
+        let s = off.saturating_sub(line_start);
+        let e = end.saturating_sub(line_start);
+        if e > s {
+            Some((
+                s.min(text_len as usize) as u32,
+                e.min(text_len as usize) as u32,
+            ))
+        } else {
+            None
+        }
     }
+}
 
-    /// The bytes of the line starting at `line_start` (up to the next
-    /// newline or EOF). One SIMD scan per call — call only once per
-    /// distinct line, not once per match.
-    fn line_slice(haystack: &[u8], line_start: usize) -> &[u8] {
-        let line_end = memchr::memchr(b'\n', &haystack[line_start..])
-            .map(|p| line_start + p)
-            .unwrap_or(haystack.len());
-        &haystack[line_start..line_end]
+// One display row per match line for a byte slice, in line order.
+// `base_line` is the 1-based line number of `content[0]`; chunk
+// callers pass the chunk's first line, so chunk results concatenate
+// in order. Only call on line-aligned slices when the matcher cannot
+// match across lines (see `parallel_search_ok`): a match never
+// straddles a chunk boundary then.
+fn collect_line_hits(
+    content: &[u8],
+    matcher: &Matcher,
+    max_count: usize,
+    only_matching: bool,
+    invert_match: bool,
+    base_line: u32,
+) -> Vec<LineHit> {
+    let mut line_hits: Vec<LineHit> = Vec::new();
+    let mut tracker = LineTracker::new(base_line);
+    if invert_match {
+        // -v: every NON-matching line is a hit (rg semantics).
+        let text = String::from_utf8_lossy(content);
+        if !matcher.is_match(content) {
+            for (idx, line_text) in text.lines().enumerate() {
+                line_hits.push((base_line + idx as u32, line_text.to_string(), Vec::new()));
+                if line_hits.len() >= max_count {
+                    break;
+                }
+            }
+        } else {
+            // Matched lines arrive in order, so dedupe + a pointer walk
+            // over the lines replaces the old HashSet of matched lines.
+            let mut matched: Vec<u32> = Vec::new();
+            for (off, _) in matcher.find_iter(content) {
+                let (line, _) = tracker.line_at(content, off);
+                if matched.last() != Some(&line) {
+                    matched.push(line);
+                }
+            }
+            let mut mi = 0usize;
+            for (idx, line_text) in text.lines().enumerate() {
+                let line = base_line + idx as u32;
+                while mi < matched.len() && matched[mi] < line {
+                    mi += 1;
+                }
+                if mi < matched.len() && matched[mi] == line {
+                    mi += 1;
+                    continue;
+                }
+                line_hits.push((line, line_text.to_string(), Vec::new()));
+                if line_hits.len() >= max_count {
+                    break;
+                }
+            }
+        }
+    } else if only_matching {
+        // -o: one row per match, showing only the matched text.
+        for (per_file, (off, end)) in matcher.find_iter(content).enumerate() {
+            if per_file >= max_count {
+                break;
+            }
+            let (line, _) = tracker.line_at(content, off);
+            let snippet = &content[off.min(content.len())..end.min(content.len())];
+            let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
+            let range = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0, text.len() as u32)]
+            };
+            line_hits.push((line, text, range));
+        }
+    } else {
+        // Default: merge same-line matches into one row carrying all
+        // their ranges. Lines are non-decreasing in match order, so a
+        // linear merge replaces the old BTreeMap (one heap node per
+        // distinct matched line). The first match on a line builds the
+        // row text; later matches only add a range.
+        for (per_file, (off, end)) in matcher.find_iter(content).enumerate() {
+            if per_file >= max_count {
+                break;
+            }
+            let (line, line_start) = tracker.line_at(content, off);
+            let multiline = end > off
+                && end <= content.len()
+                && memchr::memchr(b'\n', &content[off..end]).is_some();
+            if let Some(last) = line_hits.last_mut() {
+                if last.0 == line {
+                    if let Some(r) = range_for(
+                        content,
+                        last.1.len() as u32,
+                        off,
+                        end,
+                        line_start,
+                        multiline,
+                    ) {
+                        last.2.push(r);
+                    }
+                    continue;
+                }
+            }
+            let text = if multiline {
+                String::from_utf8_lossy(&content[off..end]).replace('\n', "\\n")
+            } else {
+                let slice = line_slice(content, line_start);
+                String::from_utf8_lossy(slice).into_owned()
+            };
+            let range = range_for(content, text.len() as u32, off, end, line_start, multiline);
+            line_hits.push((line, text, range.into_iter().collect()));
+        }
     }
+    line_hits
+}
+
+// Split `content` into at most `n` line-aligned chunks: `(start, end,
+// base_line)` with `base_line` the 1-based line number of `start`.
+// Chunk boundaries are line starts, so a single-line match can never
+// straddle chunks; base lines come from one memchr counting pass.
+fn line_chunks(content: &[u8], n: usize) -> Vec<(usize, usize, u32)> {
+    let len = content.len();
+    if n <= 1 || len == 0 {
+        return vec![(0, len, 1)];
+    }
+    let mut bounds = vec![0usize];
+    for i in 1..n {
+        let nominal = len * i / n;
+        let start = match memchr::memchr(b'\n', &content[nominal..]) {
+            Some(p) => nominal + p + 1,
+            None => len,
+        };
+        if start > bounds[bounds.len() - 1] && start < len {
+            bounds.push(start);
+        }
+    }
+    bounds.push(len);
+    let mut out = Vec::with_capacity(bounds.len() - 1);
+    let mut line = 1u32;
+    for (i, w) in bounds.windows(2).enumerate() {
+        let (s, e) = (w[0], w[1]);
+        out.push((s, e, line));
+        if i + 1 < bounds.len() - 1 {
+            line += memchr::memchr_iter(b'\n', &content[s..e]).count() as u32;
+        }
+    }
+    out
+}
+
+// Files worth splitting across threads: 16 MiB. Below this the spawn
+// cost dominates; above it the scan dominates.
+const PARALLEL_MIN_BYTES: usize = 16 * 1024 * 1024;
+
+// Whether one file may be searched in parallel chunks: literal needle
+// without `\n` (so no match can straddle a line-aligned boundary), no
+// whole-word filter (its boundary checks read past chunk edges),
+// unlimited `max_count` (per-chunk caps would skew which matches
+// survive), and more than one thread available. Regex stays serial: a
+// regex can match across lines, so no finite overlap bounds it.
+fn parallel_search_ok(content: &[u8], matcher: &Matcher, max_count: usize, threads: usize) -> bool {
+    threads > 1
+        && content.len() >= PARALLEL_MIN_BYTES
+        && max_count == usize::MAX
+        && matches!(matcher, Matcher::Literal { needle, whole_word: false, .. } if !needle.contains(&b'\n'))
+}
+
+// Parallel literal search for one large file: line-aligned chunks, one
+// thread per chunk, results concatenated in chunk order. Context lines
+// are still resolved after merging, from the full content.
+fn search_content_parallel(
+    content: &[u8],
+    matcher: &Matcher,
+    max_count: usize,
+    only_matching: bool,
+    invert_match: bool,
+    threads: usize,
+) -> Vec<LineHit> {
+    let chunks = line_chunks(content, threads);
+    if chunks.len() <= 1 {
+        return collect_line_hits(content, matcher, max_count, only_matching, invert_match, 1);
+    }
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for (start, end, base_line) in chunks {
+            handles.push(s.spawn(move || {
+                collect_line_hits(
+                    &content[start..end],
+                    matcher,
+                    max_count,
+                    only_matching,
+                    invert_match,
+                    base_line,
+                )
+            }));
+        }
+        let mut out = Vec::new();
+        for h in handles {
+            out.extend(h.join().expect("search worker panicked"));
+        }
+        out
+    })
 }
 
 /// Outcome of the receive phase: either the whole result set (walk
@@ -1471,132 +1746,24 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                         return ignore::WalkState::Continue;
                     };
 
-                    // Newline index built once per file (rg builds its line table
-                    // once per buffer too — rebuilding per match is O(matches × file)).
-                    let newline_index: Option<NewlineIndex> = Some(NewlineIndex::build(&content));
+                    let bytes: &[u8] = &content;
                     // `line_hits` holds one entry per emitted display row: normally
                     // one row per line (matches merged), but `-o` needs one row per
-                    // *match* even when several land on the same line, so a flat Vec
-                    // (sorted by line at the end) replaces the old by-line map, which
-                    // could only hold a single row per line.
-                    let mut line_hits: Vec<LineHit> = Vec::new();
-                    let newline_index = newline_index
-                        .as_ref()
-                        .expect("built above whenever a line-resolving branch runs");
-                    if invert_match {
-                        // -v: every NON-matching line is a hit (rg semantics).
-                        // Fast path: when nothing in the file matches, every line is
-                        // a hit — emit them directly without resolving match offsets
-                        // through the newline index (and without building the matched
-                        // set at all). This is the common case for selective needles
-                        // (`-v nomatch` over a whole tree) and skips an O(matches)
-                        // index pass plus a HashSet that would only ever be empty.
-                        let text = String::from_utf8_lossy(&content);
-                        if !matcher.is_match(&content) {
-                            for (idx, line_text) in text.lines().enumerate() {
-                                line_hits.push((
-                                    (idx + 1) as u32,
-                                    line_text.to_string(),
-                                    Vec::new(),
-                                ));
-                                if line_hits.len() >= max_count {
-                                    break;
-                                }
-                            }
-                        } else {
-                            let matched_lines: std::collections::HashSet<u32> = matcher
-                                .find_iter(&content)
-                                .map(|(off, _)| newline_index.line_at(off).0)
-                                .collect();
-                            for (idx, line_text) in text.lines().enumerate() {
-                                let line = (idx + 1) as u32;
-                                if matched_lines.contains(&line) {
-                                    continue;
-                                }
-                                line_hits.push((line, line_text.to_string(), Vec::new()));
-                                if line_hits.len() >= max_count {
-                                    break;
-                                }
-                            }
-                        }
-                    } else if only_matching {
-                        // -o: one row per match, showing only the matched text.
-                        for (per_file, (off, end)) in matcher.find_iter(&content).enumerate() {
-                            if per_file >= max_count {
-                                break;
-                            }
-                            let (line, _) = newline_index.line_at(off);
-                            let snippet = &content[off.min(content.len())..end.min(content.len())];
-                            let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
-                            let range = if text.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![(0, text.len() as u32)]
-                            };
-                            line_hits.push((line, text, range));
-                        }
+                    // *match* even when several land on the same line. Large files
+                    // with a literal needle are split across threads; anything
+                    // else takes the serial path over the same helper.
+                    let line_hits = if parallel_search_ok(bytes, matcher, max_count, threads) {
+                        search_content_parallel(
+                            bytes,
+                            matcher,
+                            max_count,
+                            only_matching,
+                            invert_match,
+                            threads,
+                        )
                     } else {
-                        // Default: merge same-line matches into one row carrying all
-                        // their ranges, keyed by line number.
-                        let mut by_line: std::collections::BTreeMap<
-                            u32,
-                            (String, Vec<(u32, u32)>),
-                        > = std::collections::BTreeMap::new();
-                        for (per_file, (off, end)) in matcher.find_iter(&content).enumerate() {
-                            if per_file >= max_count {
-                                break;
-                            }
-                            let (line, line_start) = newline_index.line_at(off);
-                            // Bug 16: multiline match → render the whole span.
-                            let multiline = end > off
-                                && end <= content.len()
-                                && memchr::memchr(b'\n', &content[off..end]).is_some();
-                            // Build the display text lazily: converting the whole
-                            // line per match is O(matches × line) — on a 51 MB
-                            // single line with 1,641 matches that was ~84 GB of
-                            // lossy copies (~170 s). Only the first match on a
-                            // line pays for the text; the rest just add a range.
-                            let entry = by_line.entry(line).or_insert_with(|| {
-                                let text = if multiline {
-                                    String::from_utf8_lossy(&content[off..end]).replace('\n', "\\n")
-                                } else {
-                                    let slice = NewlineIndex::line_slice(&content, line_start);
-                                    String::from_utf8_lossy(slice).into_owned()
-                                };
-                                (text, Vec::new())
-                            });
-                            let range = if multiline {
-                                // Escaped span length without building the string:
-                                // lossy span length + 1 per newline (`\n` → `\\n`).
-                                // Needed when the line already held a normal match
-                                // (then the entry text is the line, not the span).
-                                let span = &content[off..end];
-                                let n = String::from_utf8_lossy(span).len()
-                                    + memchr::memchr_iter(b'\n', span).count();
-                                if n == 0 {
-                                    None
-                                } else {
-                                    Some((0, n as u32))
-                                }
-                            } else {
-                                let s = off.saturating_sub(line_start);
-                                let e = end.saturating_sub(line_start);
-                                let len = entry.0.len() as u32;
-                                if e > s {
-                                    Some((s.min(len as usize) as u32, e.min(len as usize) as u32))
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(r) = range {
-                                entry.1.push(r);
-                            }
-                        }
-                        line_hits = by_line
-                            .into_iter()
-                            .map(|(line, (text, ranges))| (line, text, ranges))
-                            .collect();
-                    }
+                        collect_line_hits(bytes, matcher, max_count, only_matching, invert_match, 1)
+                    };
 
                     if line_hits.is_empty() {
                         return ignore::WalkState::Continue;
@@ -2270,14 +2437,223 @@ mod tests {
     }
 
     #[test]
-    fn line_at_basic() {
+    fn line_tracker_basic() {
         let h = b"first\nsecond\nthird\n";
-        let idx = NewlineIndex::build(h);
-        assert_eq!(idx.line_at(0), (1, 0));
-        assert_eq!(idx.line_at(6), (2, 6));
-        assert_eq!(idx.line_at(13), (3, 13));
-        assert_eq!(NewlineIndex::line_slice(h, 6), b"second");
-        assert_eq!(NewlineIndex::line_slice(h, 13), b"third");
+        let mut t = LineTracker::new(1);
+        assert_eq!(t.line_at(h, 0), (1, 0));
+        assert_eq!(t.line_at(h, 1), (1, 0));
+        // Match starting exactly on a newline belongs to the next line.
+        assert_eq!(t.line_at(h, 5), (2, 6));
+        assert_eq!(t.line_at(h, 6), (2, 6));
+        assert_eq!(t.line_at(h, 13), (3, 13));
+        // Empty match at EOF: last line.
+        assert_eq!(t.line_at(h, 19), (4, 19));
+        assert_eq!(line_slice(h, 6), b"second");
+        assert_eq!(line_slice(h, 13), b"third");
+    }
+
+    #[test]
+    fn line_tracker_same_offset_and_out_of_order() {
+        let h = b"a\nb\nc\n";
+        let mut t = LineTracker::new(1);
+        assert_eq!(t.line_at(h, 2), (2, 2));
+        // Same offset again: unchanged.
+        assert_eq!(t.line_at(h, 2), (2, 2));
+        // Out of order (zero-width regex match): recounts, still correct.
+        assert_eq!(t.line_at(h, 0), (1, 0));
+        assert_eq!(t.line_at(h, 4), (3, 4));
+    }
+
+    #[test]
+    fn line_tracker_base_line() {
+        // Chunk tracker: content starts at line 5 of the file.
+        let h = b"chunk line\nnext line\n";
+        let mut t = LineTracker::new(5);
+        assert_eq!(t.line_at(h, 0), (5, 0));
+        assert_eq!(t.line_at(h, 11), (6, 11));
+    }
+
+    #[test]
+    fn line_chunks_partition_and_base_lines() {
+        let mut data = Vec::new();
+        for i in 0..100 {
+            data.extend_from_slice(format!("line {i:03}\n").as_bytes());
+        }
+        let chunks = line_chunks(&data, 4);
+        assert_eq!(chunks.len(), 4);
+        // Chunks partition the file exactly, in order.
+        let mut pos = 0usize;
+        for (s, e, _) in &chunks {
+            assert_eq!(*s, pos);
+            pos = *e;
+        }
+        assert_eq!(pos, data.len());
+        // Boundaries are line starts; base lines match the line count.
+        let mut line = 1u32;
+        for (s, e, base) in &chunks {
+            assert_eq!(*base, line);
+            assert!(data[*s..].starts_with(b"line "));
+            line += memchr::memchr_iter(b'\n', &data[*s..*e]).count() as u32;
+        }
+        assert_eq!(line, 101);
+    }
+
+    #[test]
+    fn line_chunks_small_input() {
+        assert_eq!(line_chunks(b"a\nb\n", 4), vec![(0, 2, 1), (2, 4, 2)]);
+        assert_eq!(line_chunks(b"abc", 4), vec![(0, 3, 1)]);
+        assert_eq!(line_chunks(b"", 4), vec![(0, 0, 1)]);
+    }
+
+    #[test]
+    fn parallel_search_ok_gates() {
+        let big = vec![b'x'; 16 * 1024 * 1024];
+        let literal = Matcher::Literal {
+            needle: b"TODO".to_vec(),
+            case_insensitive: false,
+            whole_word: false,
+            word_unicode: true,
+        };
+        assert!(parallel_search_ok(&big, &literal, usize::MAX, 4));
+        assert!(!parallel_search_ok(&big, &literal, usize::MAX, 1));
+        assert!(!parallel_search_ok(&big, &literal, 200, 4));
+        assert!(!parallel_search_ok(b"small", &literal, usize::MAX, 4));
+        let newline_needle = Matcher::Literal {
+            needle: b"a\nb".to_vec(),
+            case_insensitive: false,
+            whole_word: false,
+            word_unicode: true,
+        };
+        assert!(!parallel_search_ok(&big, &newline_needle, usize::MAX, 4));
+        let whole_word = Matcher::Literal {
+            needle: b"TODO".to_vec(),
+            case_insensitive: false,
+            whole_word: true,
+            word_unicode: true,
+        };
+        assert!(!parallel_search_ok(&big, &whole_word, usize::MAX, 4));
+        let re = Matcher::Regex(regex::bytes::Regex::new("TODO").unwrap());
+        assert!(!parallel_search_ok(&big, &re, usize::MAX, 4));
+    }
+
+    fn literal_matcher(needle: &[u8]) -> Matcher {
+        Matcher::Literal {
+            needle: needle.to_vec(),
+            case_insensitive: false,
+            whole_word: false,
+            word_unicode: true,
+        }
+    }
+
+    fn sample_lines() -> Vec<u8> {
+        // 300 lines; TODO on scattered lines, incl. two per line and
+        // lines that are just the needle.
+        let mut data = Vec::new();
+        for i in 0..300 {
+            match i % 7 {
+                0 => data.extend_from_slice(b"TODO fix this\n"),
+                1 => data.extend_from_slice(b"plain line\n"),
+                2 => data.extend_from_slice(b"TODO and TODO again\n"),
+                3 => data.extend_from_slice(b"TODO\n"),
+                _ => data.extend_from_slice(format!("filler {i}\n").as_bytes()),
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn parallel_matches_serial_default() {
+        let data = sample_lines();
+        let m = literal_matcher(b"TODO");
+        let serial = collect_line_hits(&data, &m, usize::MAX, false, false, 1);
+        let parallel = search_content_parallel(&data, &m, usize::MAX, false, false, 4);
+        assert_eq!(parallel, serial);
+        assert!(!serial.is_empty());
+    }
+
+    #[test]
+    fn parallel_matches_serial_only_matching() {
+        let data = sample_lines();
+        let m = literal_matcher(b"TODO");
+        let serial = collect_line_hits(&data, &m, usize::MAX, true, false, 1);
+        let parallel = search_content_parallel(&data, &m, usize::MAX, true, false, 4);
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn parallel_matches_serial_invert() {
+        let data = sample_lines();
+        let m = literal_matcher(b"TODO");
+        let serial = collect_line_hits(&data, &m, usize::MAX, false, true, 1);
+        let parallel = search_content_parallel(&data, &m, usize::MAX, false, true, 4);
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn parallel_matches_serial_case_insensitive() {
+        let data = sample_lines();
+        let m = Matcher::Literal {
+            needle: b"todo".to_vec(),
+            case_insensitive: true,
+            whole_word: false,
+            word_unicode: true,
+        };
+        let serial = collect_line_hits(&data, &m, usize::MAX, false, false, 1);
+        let parallel = search_content_parallel(&data, &m, usize::MAX, false, false, 4);
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn collect_line_hits_multiline_regex_span() {
+        let data = b"foo\nbar foo\nbaz\n";
+        let m = Matcher::Regex(regex::bytes::Regex::new("foo\nbar").unwrap());
+        let hits = collect_line_hits(data, &m, usize::MAX, false, false, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 1);
+        assert_eq!(hits[0].1, "foo\\nbar");
+        assert_eq!(hits[0].2, vec![(0, 8)]);
+    }
+
+    #[test]
+    fn read_for_search_mmaps_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        let mut data = Vec::new();
+        for i in 0..20000 {
+            data.extend_from_slice(format!("line {i} TODO here\n").as_bytes());
+        }
+        assert!(data.len() > 256 * 1024);
+        std::fs::write(&path, &data).unwrap();
+        let content = read_for_search(&path, false).unwrap().unwrap();
+        assert_eq!(&*content, &data[..]);
+    }
+
+    #[test]
+    fn read_for_search_large_binary_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let mut data = vec![b'a'; 300 * 1024];
+        data[100] = 0u8;
+        std::fs::write(&path, &data).unwrap();
+        assert!(read_for_search(&path, false).unwrap().is_none());
+        // -a still searches it.
+        let content = read_for_search(&path, true).unwrap().unwrap();
+        assert_eq!(content.len(), data.len());
+    }
+
+    #[test]
+    fn read_for_search_large_utf16_transcodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-utf16.txt");
+        let mut data = vec![0xFF, 0xFE];
+        let text = "hello world\n".repeat(20000);
+        for u in text.encode_utf16() {
+            data.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(data.len() > 256 * 1024);
+        std::fs::write(&path, &data).unwrap();
+        let content = read_for_search(&path, false).unwrap().unwrap();
+        assert_eq!(&*content, text.as_bytes());
     }
 
     // ── find_in_chunk ───────────────────────────────────────────────────
