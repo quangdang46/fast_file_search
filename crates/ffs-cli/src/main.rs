@@ -41,10 +41,12 @@ fn main() -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) => {
             // `--format json` consumers parse structured output — a plain
-            // "Error: ..." line breaks that contract, so mirror the error as
-            // JSON on stderr before propagating.
+            // "Error: ..." line breaks that contract, so print the error
+            // as JSON on stderr exactly once and exit 1 directly instead
+            // of returning `Err` (which would add a duplicate plain line).
             if matches!(format, cli::OutputFormat::Json) {
                 eprintln!("{}", serde_json::json!({ "error": format!("{e:#}") }));
+                std::process::exit(1);
             }
             Err(e)
         }

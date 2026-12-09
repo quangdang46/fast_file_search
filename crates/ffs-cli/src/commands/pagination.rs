@@ -50,19 +50,51 @@ impl<T> Page<T> {
 // caller can borrow individual fields without keeping the page itself around).
 // Empty pages never render an inverted range: offset past the end prints
 // nothing, a limit-0 probe prints an honest hint instead.
+//
+// Callers whose `total` is exact (e.g. `Page::paginate`, which collected
+// everything) use this; callers whose total is only a lower bound because
+// the scan stopped at the `offset + limit` cutoff (grep, glob) must use
+// `footer_at_least` instead, so a truncated page never presents the bound
+// as an exact total.
 pub(crate) fn footer(total: usize, offset: usize, returned: usize, has_more: bool) -> String {
+    footer_inner(total, offset, returned, has_more, false)
+}
+
+// Same as `footer`, but `total` is a lower bound: when more results may
+// exist past this page the total renders with a `+` (`[1-3 of 3+]`).
+pub(crate) fn footer_at_least(
+    total: usize,
+    offset: usize,
+    returned: usize,
+    has_more: bool,
+) -> String {
+    footer_inner(total, offset, returned, has_more, true)
+}
+
+fn footer_inner(
+    total: usize,
+    offset: usize,
+    returned: usize,
+    has_more: bool,
+    lower_bound: bool,
+) -> String {
     if total == 0 {
         return String::new();
     }
+    let total_label = if lower_bound && has_more {
+        format!("{total}+")
+    } else {
+        total.to_string()
+    };
     if returned == 0 {
         return if has_more {
-            format!("[showing 0 of {total} — use --limit to page]\n")
+            format!("[showing 0 of {total_label} — use --limit to page]\n")
         } else {
             String::new()
         };
     }
     let end = offset.saturating_add(returned);
-    let mut out = format!("[{}-{} of {}]", offset + 1, end, total);
+    let mut out = format!("[{}-{} of {}]", offset + 1, end, total_label);
     if has_more {
         out.push_str(&format!(" — next: --offset {end}"));
     }
@@ -72,7 +104,7 @@ pub(crate) fn footer(total: usize, offset: usize, returned: usize, has_more: boo
 
 #[cfg(test)]
 mod tests {
-    use super::{footer, Page};
+    use super::{footer, footer_at_least, Page};
 
     #[test]
     fn first_page_with_limit_smaller_than_total() {
@@ -165,5 +197,18 @@ mod tests {
         let s = footer(21, 0, 0, true);
         assert_eq!(s, "[showing 0 of 21 — use --limit to page]\n");
         assert!(!s.starts_with("[1-0"));
+    }
+
+    #[test]
+    fn footer_at_least_marks_truncated_total_with_plus() {
+        assert_eq!(
+            footer_at_least(3, 0, 3, true),
+            "[1-3 of 3+] — next: --offset 3\n"
+        );
+        assert_eq!(footer_at_least(3, 0, 3, false), "[1-3 of 3]\n");
+        assert_eq!(
+            footer_at_least(3, 0, 0, true),
+            "[showing 0 of 3+ — use --limit to page]\n"
+        );
     }
 }
