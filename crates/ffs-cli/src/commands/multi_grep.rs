@@ -164,7 +164,7 @@ impl NewlineIndex {
     /// The bytes of the line starting at `line_start` (up to the next
     /// newline or EOF). One SIMD scan per call — call only once per
     /// distinct line, not once per match.
-    fn line_slice<'a>(haystack: &'a [u8], line_start: usize) -> &'a [u8] {
+    fn line_slice(haystack: &[u8], line_start: usize) -> &[u8] {
         let line_end = memchr::memchr(b'\n', &haystack[line_start..])
             .map(|p| line_start + p)
             .unwrap_or(haystack.len());

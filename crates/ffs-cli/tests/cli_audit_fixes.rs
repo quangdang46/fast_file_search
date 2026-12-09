@@ -278,6 +278,35 @@ fn json_mode_error_printed_once() {
 #[test]
 fn null_separated_paths() {
     let tmp = TempDir::new().unwrap();
+    write_file(tmp.path(), "alpha.txt", "newline name needle\n");
+    write_file(tmp.path(), "plain.txt", "newline name needle\n");
+    let out = run(tmp.path(), &["grep", "-l", "--null", "newline name needle"]);
+    assert!(out.status.success());
+    // Paths are NUL-separated: exactly two records plus the trailing empty
+    // one after the final NUL.
+    let records: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    assert_eq!(records.len(), 3, "got: {:?}", out.stdout);
+    assert_eq!(records[2], b"");
+    let mut names = vec![records[0], records[1]];
+    names.sort_unstable();
+    // grep -l prints absolute paths; only the basenames are asserted.
+    assert!(
+        names[0].ends_with(b"alpha.txt") && names[1].ends_with(b"plain.txt"),
+        "got: {names:?}"
+    );
+
+    let out = run(tmp.path(), &["find", "--null", "--no-fuzzy", "plain"]);
+    assert_eq!(out.stdout, b"plain.txt\0", "got: {:?}", out.stdout);
+    let out = run(tmp.path(), &["glob", "--null", "plain.txt"]);
+    assert_eq!(out.stdout, b"plain.txt\0", "got: {:?}", out.stdout);
+}
+
+// Windows forbids control characters (including `\n`) in file names, so
+// the newline-filename case only runs on Unix.
+#[test]
+#[cfg(not(windows))]
+fn null_separated_paths_newline_filename() {
+    let tmp = TempDir::new().unwrap();
     write_file(tmp.path(), "weird\nname.txt", "newline name needle\n");
     write_file(tmp.path(), "plain.txt", "newline name needle\n");
     let out = run(tmp.path(), &["grep", "-l", "--null", "newline name needle"]);
@@ -288,11 +317,6 @@ fn null_separated_paths() {
     assert_eq!(records.len(), 3, "got: {:?}", out.stdout);
     assert_eq!(records[2], b"");
     assert!(records[0].ends_with(b"name.txt") || records[1].ends_with(b"name.txt"));
-
-    let out = run(tmp.path(), &["find", "--null", "--no-fuzzy", "plain"]);
-    assert_eq!(out.stdout, b"plain.txt\0", "got: {:?}", out.stdout);
-    let out = run(tmp.path(), &["glob", "--null", "plain.txt"]);
-    assert_eq!(out.stdout, b"plain.txt\0", "got: {:?}", out.stdout);
 }
 
 // ── F11: --max-columns ───────────────────────────────────────────────────
