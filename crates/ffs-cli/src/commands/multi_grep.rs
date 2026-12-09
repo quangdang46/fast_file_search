@@ -5,9 +5,11 @@
 //! **literal** text (not regex); matching is OR across all needles in a single
 //! pass per file.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use aho_corasick::AhoCorasickBuilder;
 use anyhow::Result;
@@ -23,6 +25,19 @@ use crate::cli::OutputFormat;
 /// byte in its first 512B would otherwise be fully materialized per rayon
 /// worker just to answer a yes/no question.
 const STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+// Sort-or-stream deadline, shared with `grep.rs` (same env knob): the
+// walk has this long to finish before text rows start streaming in walk
+// order instead of being buffered and sorted. JSON stays buffered.
+const STREAM_DEADLINE: Duration = Duration::from_millis(100);
+
+fn stream_deadline() -> Duration {
+    std::env::var("FFS_GREP_STREAM_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(STREAM_DEADLINE)
+}
 
 /// Peek the first 512B for a NUL byte (rg's binary heuristic — same window
 /// as `grep.rs`'s `BINARY_PROBE_LEN`), without reading the rest of the file.
@@ -133,6 +148,148 @@ fn collect_patterns(args: &Args) -> Result<Vec<String>> {
     Ok(out)
 }
 
+// One rendered text row, shared by the buffered `emit` closure and the
+// streaming writer so both paths print byte-identical rows.
+fn render_hit(h: &GrepHit, compact: bool, compact_root: &Path) -> String {
+    let mut out = String::new();
+    let path_spec = super::render::path_spec();
+    let line_spec = super::render::line_spec();
+    let rel = |abs: &str| {
+        let abs_canon = Path::new(abs)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(abs));
+        abs_canon
+            .strip_prefix(compact_root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| abs.to_string())
+    };
+    if h.line == 0 {
+        let disp = if compact {
+            rel(&h.path)
+        } else {
+            super::render::colorize(&h.path, &path_spec)
+        };
+        out.push_str(&disp);
+        out.push('\n');
+    } else if compact {
+        out.push_str(&rel(&h.path));
+        out.push(':');
+        out.push_str(&h.line.to_string());
+        out.push_str(": ");
+        out.push_str(&h.text);
+        out.push('\n');
+    } else {
+        out.push_str(&super::render::colorize(&h.path, &path_spec));
+        out.push(':');
+        out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
+        if h.matched_patterns.is_empty() {
+            out.push_str(": ");
+            out.push_str(&super::render::colorize_matches(&h.text, &h.match_ranges));
+        } else {
+            out.push_str(&format!(": [{}] ", h.matched_patterns.join("|")));
+            out.push_str(&super::render::colorize_matches(&h.text, &h.match_ranges));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+enum Collected {
+    Buffered(Vec<GrepHit>),
+    Streamed,
+}
+
+struct CollectOpts {
+    deadline: Duration,
+    stream_text: bool,
+    limit: usize,
+    compact: bool,
+    path_only_mode: bool,
+    compact_root: PathBuf,
+    patterns: Vec<String>,
+    total_files: usize,
+}
+
+// Receives per-file hit batches from the walk thread. Text mode applies the
+// sort-or-stream deadline: if the walk finishes inside it, hits are
+// returned buffered (caller sorts, exactly like the old output); past it,
+// rows stream to stdout in arrival order and the caller returns early.
+// JSON always buffers — its totals are part of the payload object.
+// Multi-grep text output has no pagination footer, so streamed rows carry
+// no marker either (rg's default is the same: walk order, no marker).
+fn collect_hits(rx: mpsc::Receiver<Vec<GrepHit>>, opts: CollectOpts) -> Collected {
+    if !opts.stream_text {
+        let mut hits = Vec::new();
+        while let Ok(batch) = rx.recv() {
+            hits.extend(batch);
+        }
+        return Collected::Buffered(hits);
+    }
+    let deadline_at = Instant::now() + opts.deadline;
+    let mut buffered: Vec<GrepHit> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline_at {
+            break;
+        }
+        match rx.recv_timeout(deadline_at - now) {
+            Ok(batch) => {
+                for h in batch {
+                    if opts.path_only_mode && !seen_paths.insert(h.path.clone()) {
+                        continue;
+                    }
+                    buffered.push(h);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Collected::Buffered(buffered);
+            }
+        }
+    }
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    let mut emitted = 0usize;
+    let write_batch = |batch: &[GrepHit],
+                       out: &mut std::io::BufWriter<std::io::StdoutLock<'_>>,
+                       emitted: &mut usize,
+                       opts: &CollectOpts| {
+        for h in batch {
+            if *emitted >= opts.limit {
+                break;
+            }
+            let _ = out.write_all(render_hit(h, opts.compact, &opts.compact_root).as_bytes());
+            *emitted += 1;
+        }
+        let _ = out.flush();
+    };
+    // Rows that arrived inside the deadline stream first, in arrival order.
+    // Path-only dedup already ran while buffering; the limit applies here.
+    write_batch(&buffered, &mut out, &mut emitted, &opts);
+    // Keep draining until the walk thread disconnects: a parked receiver
+    // would fill the bounded channel and stall the walk.
+    while let Ok(batch) = rx.recv() {
+        let mut fresh: Vec<GrepHit> = Vec::with_capacity(batch.len());
+        for h in batch {
+            if opts.path_only_mode && !seen_paths.insert(h.path.clone()) {
+                continue;
+            }
+            fresh.push(h);
+        }
+        write_batch(&fresh, &mut out, &mut emitted, &opts);
+    }
+    if emitted == 0 {
+        let _ = writeln!(
+            out,
+            "[no matches across {} files for patterns {:?}]",
+            opts.total_files, opts.patterns
+        );
+        let _ = out.flush();
+    }
+    Collected::Streamed
+}
+
 /// Precomputed newline index for O(log n) byte-to-line mapping — avoids the
 /// O(offset) linear rescan-from-zero that a naive `byte_to_line` would do for
 /// every match (quadratic on hit-dense files). Built once per file.
@@ -196,132 +353,159 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         args.max_count
     };
 
-    let hits_mutex: Mutex<Vec<GrepHit>> = Mutex::new(Vec::new());
     let hit_counter = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
 
-    files.par_iter().for_each(|path: &PathBuf| {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
+    // Bounded channel (fd: 2 x threads) between the rayon workers and the
+    // printer: workers block when the printer falls behind instead of
+    // accumulating an unbounded hit Vec. The walk thread owns the sender,
+    // so the channel closes exactly when the walk ends.
+    let threads = rayon::current_num_threads().max(1);
+    let (hits_tx, hits_rx) = mpsc::sync_channel::<Vec<GrepHit>>(threads * 2);
+    let stream_text = matches!(format, OutputFormat::Text);
+    let deadline = stream_deadline();
+    // Canonicalize once so `strip_prefix` works even when the walker yields
+    // absolute paths and `--root` was passed as `.` or relative.
+    let compact_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
-        // -l on a large file: stream through Aho-Corasick instead of
-        // fs::read-ing the whole thing just to answer a yes/no question.
-        if args.files_with_matches
-            && std::fs::metadata(path).is_ok_and(|m| m.len() >= STREAM_THRESHOLD)
-        {
-            if probably_binary_prefix(path) {
-                return;
-            }
-            let matched = std::fs::File::open(path).is_ok_and(|f| {
-                ac.stream_find_iter(std::io::BufReader::new(f))
-                    .next()
-                    .is_some()
-            });
-            if !matched {
-                return;
-            }
-            let prior = hit_counter.fetch_add(1, Ordering::Relaxed);
-            if prior >= limit {
-                stop.store(true, Ordering::Relaxed);
-                return;
-            }
-            if let Ok(mut guard) = hits_mutex.lock() {
-                if guard.len() < limit {
-                    guard.push(GrepHit {
+    let collected = std::thread::scope(|s| {
+        let walk = s.spawn(|| {
+            // Move the sender into the walk thread so the channel closes
+            // exactly when the walk ends; a borrowed sender would outlive
+            // the walk and `collect_hits` would block forever on `recv`.
+            let hits_tx = hits_tx;
+            files.par_iter().for_each(|path: &PathBuf| {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                // -l on a large file: stream through Aho-Corasick instead of
+                // fs::read-ing the whole thing just to answer a yes/no question.
+                if args.files_with_matches
+                    && std::fs::metadata(path).is_ok_and(|m| m.len() >= STREAM_THRESHOLD)
+                {
+                    if probably_binary_prefix(path) {
+                        return;
+                    }
+                    let matched = std::fs::File::open(path).is_ok_and(|f| {
+                        ac.stream_find_iter(std::io::BufReader::new(f))
+                            .next()
+                            .is_some()
+                    });
+                    if !matched {
+                        return;
+                    }
+                    let prior = hit_counter.fetch_add(1, Ordering::Relaxed);
+                    if prior >= limit {
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    // A failed send means the receiver is gone; drop the batch.
+                    // Overshoot past `limit` is fine: the receiver truncates.
+                    let _ = hits_tx.send(vec![GrepHit {
                         path: path.to_string_lossy().into_owned(),
                         line: 0,
                         text: String::new(),
                         matched_patterns: Vec::new(),
                         match_ranges: Vec::new(),
+                    }]);
+                    return;
+                }
+
+                let Ok(content) = std::fs::read(path) else {
+                    return;
+                };
+                // Same 512B binary window as `grep.rs` (`BINARY_PROBE_LEN`): a NUL
+                // past it does not make the file binary (rg contract, issue 122).
+                let probe = &content[..content.len().min(512)];
+                if probe.contains(&0u8) {
+                    return;
+                }
+
+                // Collect matches keyed by line so we de-dupe and attach which patterns hit.
+                // pattern_id from Aho-Corasick is the index into `patterns`.
+                // (text, matched_patterns, match_ranges)
+                type LineHits = (String, Vec<String>, Vec<(u32, u32)>);
+                let mut by_line: std::collections::BTreeMap<u32, LineHits> =
+                    std::collections::BTreeMap::new();
+
+                let newline_index = NewlineIndex::build(&content);
+                for (per_file, mat) in ac.find_iter(&content).enumerate() {
+                    if per_file >= max_count {
+                        break;
+                    }
+                    let (line, line_start) = newline_index.line_at(mat.start());
+                    let pat = patterns[mat.pattern().as_usize()].clone();
+                    let entry = by_line.entry(line).or_insert_with(|| {
+                        (
+                            String::from_utf8_lossy(NewlineIndex::line_slice(&content, line_start))
+                                .into_owned(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
                     });
-                } else {
-                    stop.store(true, Ordering::Relaxed);
+                    if !entry.1.contains(&pat) {
+                        entry.1.push(pat);
+                    }
+                    // Byte range of this match relative to the displayed line.
+                    let s = mat.start().saturating_sub(line_start);
+                    let e = mat.end().saturating_sub(line_start);
+                    let len = entry.0.len();
+                    if e > s {
+                        entry.2.push((s.min(len) as u32, e.min(len) as u32));
+                    }
+                    if args.files_with_matches && !by_line.is_empty() {
+                        break;
+                    }
                 }
-            }
-            return;
-        }
 
-        let Ok(content) = std::fs::read(path) else {
-            return;
-        };
-        // Same 512B binary window as `grep.rs` (`BINARY_PROBE_LEN`): a NUL
-        // past it does not make the file binary (rg contract, issue 122).
-        let probe = &content[..content.len().min(512)];
-        if probe.contains(&0u8) {
-            return;
-        }
+                if by_line.is_empty() {
+                    return;
+                }
 
-        // Collect matches keyed by line so we de-dupe and attach which patterns hit.
-        // pattern_id from Aho-Corasick is the index into `patterns`.
-        // (text, matched_patterns, match_ranges)
-        type LineHits = (String, Vec<String>, Vec<(u32, u32)>);
-        let mut by_line: std::collections::BTreeMap<u32, LineHits> =
-            std::collections::BTreeMap::new();
+                let local_hits: Vec<GrepHit> = by_line
+                    .into_iter()
+                    .map(|(line, (text, matched_patterns, match_ranges))| GrepHit {
+                        path: path.to_string_lossy().into_owned(),
+                        line,
+                        text,
+                        matched_patterns,
+                        match_ranges,
+                    })
+                    .collect();
 
-        let newline_index = NewlineIndex::build(&content);
-        for (per_file, mat) in ac.find_iter(&content).enumerate() {
-            if per_file >= max_count {
-                break;
-            }
-            let (line, line_start) = newline_index.line_at(mat.start());
-            let pat = patterns[mat.pattern().as_usize()].clone();
-            let entry = by_line.entry(line).or_insert_with(|| {
-                (
-                    String::from_utf8_lossy(NewlineIndex::line_slice(&content, line_start))
-                        .into_owned(),
-                    Vec::new(),
-                    Vec::new(),
-                )
+                let prior = hit_counter.fetch_add(local_hits.len(), Ordering::Relaxed);
+                if prior >= limit {
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+
+                // A failed send means the receiver is gone; drop the batch.
+                // Overshoot past `limit` is fine: the receiver truncates.
+                let _ = hits_tx.send(local_hits);
             });
-            if !entry.1.contains(&pat) {
-                entry.1.push(pat);
-            }
-            // Byte range of this match relative to the displayed line.
-            let s = mat.start().saturating_sub(line_start);
-            let e = mat.end().saturating_sub(line_start);
-            let len = entry.0.len();
-            if e > s {
-                entry.2.push((s.min(len) as u32, e.min(len) as u32));
-            }
-            if args.files_with_matches && !by_line.is_empty() {
-                break;
-            }
-        }
-
-        if by_line.is_empty() {
-            return;
-        }
-
-        let local_hits: Vec<GrepHit> = by_line
-            .into_iter()
-            .map(|(line, (text, matched_patterns, match_ranges))| GrepHit {
-                path: path.to_string_lossy().into_owned(),
-                line,
-                text,
-                matched_patterns,
-                match_ranges,
-            })
-            .collect();
-
-        let prior = hit_counter.fetch_add(local_hits.len(), Ordering::Relaxed);
-        if prior >= limit {
-            stop.store(true, Ordering::Relaxed);
-            return;
-        }
-
-        if let Ok(mut guard) = hits_mutex.lock() {
-            for h in local_hits {
-                if guard.len() >= limit {
-                    stop.store(true, Ordering::Relaxed);
-                    break;
-                }
-                guard.push(h);
-            }
-        }
+        });
+        let out = collect_hits(
+            hits_rx,
+            CollectOpts {
+                deadline,
+                stream_text,
+                limit,
+                compact: args.compact,
+                path_only_mode: args.files_with_matches,
+                compact_root: compact_root.clone(),
+                patterns: patterns.clone(),
+                total_files,
+            },
+        );
+        let _ = walk.join();
+        out
     });
 
-    let mut hits = hits_mutex.into_inner().unwrap_or_default();
+    let mut hits = match collected {
+        Collected::Buffered(hits) => hits,
+        Collected::Streamed => return Ok(()),
+    };
     hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
     hits.truncate(limit);
 
@@ -350,51 +534,10 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     };
 
     let compact = args.compact;
-    // Canonicalize once so `strip_prefix` works even when the walker yields
-    // absolute paths and `--root` was passed as `.` or relative.
-    let compact_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     super::emit(format, &payload, |p| {
         let mut out = String::new();
-        let path_spec = super::render::path_spec();
-        let line_spec = super::render::line_spec();
-        let rel = |abs: &str| {
-            let abs_canon = Path::new(abs)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(abs));
-            abs_canon
-                .strip_prefix(&compact_root)
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| abs.to_string())
-        };
         for h in &p.hits {
-            if h.line == 0 {
-                let disp = if compact {
-                    rel(&h.path)
-                } else {
-                    super::render::colorize(&h.path, &path_spec)
-                };
-                out.push_str(&disp);
-                out.push('\n');
-            } else if compact {
-                out.push_str(&rel(&h.path));
-                out.push(':');
-                out.push_str(&h.line.to_string());
-                out.push_str(": ");
-                out.push_str(&h.text);
-                out.push('\n');
-            } else {
-                out.push_str(&super::render::colorize(&h.path, &path_spec));
-                out.push(':');
-                out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
-                if h.matched_patterns.is_empty() {
-                    out.push_str(": ");
-                    out.push_str(&super::render::colorize_matches(&h.text, &h.match_ranges));
-                } else {
-                    out.push_str(&format!(": [{}] ", h.matched_patterns.join("|")));
-                    out.push_str(&super::render::colorize_matches(&h.text, &h.match_ranges));
-                }
-                out.push('\n');
-            }
+            out.push_str(&render_hit(h, compact, &compact_root));
         }
         if p.hits.is_empty() {
             out.push_str(&format!(

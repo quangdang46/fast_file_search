@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc;
+use std::sync::mpsc::SyncSender;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Parser;
@@ -140,7 +142,7 @@ fn read_prefix(path: &Path, search_text: bool) -> std::io::Result<Option<(Vec<u8
 /// variant share one accounting implementation.
 fn push_path_hit(
     path: &Path,
-    hits_mutex: &Mutex<Vec<GrepHit>>,
+    hits_tx: &SyncSender<Vec<GrepHit>>,
     hit_counter: &AtomicUsize,
     stop: &std::sync::atomic::AtomicBool,
     take: usize,
@@ -150,20 +152,30 @@ fn push_path_hit(
         stop.store(true, Ordering::Relaxed);
         return;
     }
-    if let Ok(mut guard) = hits_mutex.lock() {
-        if guard.len() >= take {
-            stop.store(true, Ordering::Relaxed);
-            return;
-        }
-        guard.push(GrepHit {
-            path: path.to_string_lossy().into_owned(),
-            line: 0,
-            text: String::new(),
-            match_ranges: Vec::new(),
-            context_before: Vec::new(),
-            context_after: Vec::new(),
-        });
-    }
+    // A failed send means the receiver is gone (process exiting); drop it.
+    let _ = hits_tx.send(vec![GrepHit {
+        path: path.to_string_lossy().into_owned(),
+        line: 0,
+        text: String::new(),
+        match_ranges: Vec::new(),
+        context_before: Vec::new(),
+        context_after: Vec::new(),
+    }]);
+}
+
+/// Sort-or-stream deadline (fd's `ReceiverBuffer` model): if the walk
+/// finishes within this window the result is sorted exactly like the old
+/// buffered output; past it, rows stream as found and the footer gains a
+/// `[streamed]` marker. Overridable for tests via
+/// `FFS_GREP_STREAM_DEADLINE_MS` (0 forces streaming).
+const STREAM_DEADLINE: Duration = Duration::from_millis(100);
+
+fn stream_deadline() -> Duration {
+    std::env::var("FFS_GREP_STREAM_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(STREAM_DEADLINE)
 }
 
 /// Threshold above which `-l`/`--files-without-match` streams a literal
@@ -477,6 +489,64 @@ fn truncate_display(
         .map(|(s, e)| (*s, (*e).min(cut_len)))
         .collect();
     (format!("{cut}…"), kept)
+}
+
+/// Render one hit as compact `path:line: text` rows (or a bare path row
+/// for `-l`). Shared by the buffered renderer and the streaming writer so
+/// both modes emit identical rows.
+fn render_hit_compact(h: &GrepHit, null_sep: bool, max_columns: Option<usize>) -> String {
+    let mut out = String::new();
+    if h.line == 0 {
+        out.push_str(&h.path);
+        out.push(if null_sep { '\0' } else { '\n' });
+    } else {
+        let (text, _) = truncate_display(&h.text, &h.match_ranges, max_columns);
+        out.push_str(&h.path);
+        out.push(':');
+        out.push_str(&h.line.to_string());
+        out.push_str(": ");
+        out.push_str(&text);
+        out.push('\n');
+    }
+    out
+}
+
+/// Render one hit as verbose rows (context lines + match row + `--`
+/// separator). Shared by the buffered renderer and the streaming writer.
+fn render_hit_verbose(h: &GrepHit, null_sep: bool, max_columns: Option<usize>) -> String {
+    let mut out = String::new();
+    let path_spec = super::render::path_spec();
+    let line_spec = super::render::line_spec();
+    if h.line == 0 {
+        out.push_str(&super::render::colorize(&h.path, &path_spec));
+        out.push(if null_sep { '\0' } else { '\n' });
+        return out;
+    }
+    for c in &h.context_before {
+        let (c, _) = truncate_display(c, &[], max_columns);
+        out.push_str(&super::render::colorize(&h.path, &path_spec));
+        out.push('-');
+        out.push_str(&c);
+        out.push('\n');
+    }
+    let (text, ranges) = truncate_display(&h.text, &h.match_ranges, max_columns);
+    out.push_str(&super::render::colorize(&h.path, &path_spec));
+    out.push(':');
+    out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
+    out.push_str(": ");
+    out.push_str(&super::render::colorize_matches(&text, &ranges));
+    out.push('\n');
+    for c in &h.context_after {
+        let (c, _) = truncate_display(c, &[], max_columns);
+        out.push_str(&super::render::colorize(&h.path, &path_spec));
+        out.push('-');
+        out.push_str(&c);
+        out.push('\n');
+    }
+    if !h.context_before.is_empty() || !h.context_after.is_empty() {
+        out.push_str("--\n");
+    }
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -901,6 +971,201 @@ impl NewlineIndex {
     }
 }
 
+/// Outcome of the receive phase: either the whole result set (walk
+/// finished inside the deadline, or JSON/--group mode) for the caller to
+/// sort and render as before, or a streamed result whose rows are already
+/// on stdout and only the summary numbers remain.
+enum Collected {
+    Buffered {
+        hits: Vec<GrepHit>,
+        total_files: usize,
+    },
+    Streamed {
+        total_matches_at_least: usize,
+    },
+}
+
+/// Options the receiver needs to render streamed rows and the footer.
+struct CollectOpts {
+    deadline: Duration,
+    stream_text: bool,
+    take: usize,
+    offset: usize,
+    limit: usize,
+    compact: bool,
+    null_sep: bool,
+    max_columns: Option<usize>,
+    path_only_mode: bool,
+    limit_zero: bool,
+    total_files_hint: usize,
+}
+
+/// Write one rendered row to the streaming writer, applying the same
+/// colour gate as `emit` (ANSI only on a tty without NO_COLOR).
+fn write_streamed_row(out: &mut std::io::BufWriter<std::io::StdoutLock>, row: &str, color: bool) {
+    use std::io::Write;
+    if color {
+        let _ = out.write_all(row.as_bytes());
+    } else {
+        let _ = out.write_all(super::render::strip_ansi(row).as_bytes());
+    }
+}
+
+/// Receive per-file hit batches from the walk thread. Text mode applies
+/// the sort-or-stream deadline; JSON/--group drain everything because
+/// their totals are part of the payload and rows cannot go out early.
+fn collect_hits(
+    rx: mpsc::Receiver<Vec<GrepHit>>,
+    opts: CollectOpts,
+    file_counter: &AtomicUsize,
+) -> Collected {
+    let resolve_total = || {
+        if opts.total_files_hint == usize::MAX {
+            file_counter.load(Ordering::Relaxed)
+        } else {
+            opts.total_files_hint
+        }
+    };
+    if !opts.stream_text {
+        let mut hits = Vec::new();
+        while let Ok(batch) = rx.recv() {
+            hits.extend(batch);
+        }
+        return Collected::Buffered {
+            hits,
+            total_files: resolve_total(),
+        };
+    }
+
+    let start = Instant::now();
+    let mut hits: Vec<GrepHit> = Vec::new();
+    let mut streaming = false;
+    let mut seen: usize = 0;
+    let mut skipped: usize = 0;
+    let mut emitted: usize = 0;
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Option<std::io::BufWriter<std::io::StdoutLock>> = None;
+    let color = super::render::color_enabled();
+    // Batches that arrived inside the deadline, held for the first streamed
+    // batch when the deadline fires — dropping them would lose the first hits.
+    let mut pending: Option<Vec<GrepHit>> = None;
+    loop {
+        let batch = if let Some(p) = pending.take() {
+            Some(p)
+        } else if streaming {
+            rx.recv().ok()
+        } else {
+            match rx.recv_timeout(opts.deadline.saturating_sub(start.elapsed())) {
+                Ok(batch) => Some(batch),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    streaming = true;
+                    pending = Some(std::mem::take(&mut hits));
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        };
+        let Some(batch) = batch else { break };
+        if !streaming {
+            hits.extend(batch);
+            continue;
+        }
+        // Streamed mode: rows go out in walk order as they arrive.
+        let out = out.get_or_insert_with(|| std::io::BufWriter::new(std::io::stdout().lock()));
+        for h in batch {
+            if opts.path_only_mode {
+                // Bare paths only, deduped; no footer may follow them.
+                if h.line != 0 || !seen_paths.insert(h.path.clone()) {
+                    continue;
+                }
+                seen += 1;
+                if seen > opts.take {
+                    continue;
+                }
+                if skipped < opts.offset {
+                    skipped += 1;
+                    continue;
+                }
+                if emitted >= opts.limit {
+                    continue;
+                }
+                write_streamed_row(
+                    out,
+                    &render_hit_compact(&h, opts.null_sep, opts.max_columns),
+                    color,
+                );
+                emitted += 1;
+                continue;
+            }
+            seen += 1;
+            if seen > opts.take {
+                continue;
+            }
+            if skipped < opts.offset {
+                skipped += 1;
+                continue;
+            }
+            if emitted >= opts.limit {
+                continue;
+            }
+            let row = if opts.compact {
+                render_hit_compact(&h, opts.null_sep, opts.max_columns)
+            } else {
+                render_hit_verbose(&h, opts.null_sep, opts.max_columns)
+            };
+            write_streamed_row(out, &row, color);
+            emitted += 1;
+        }
+        // Flush per batch so the first rows reach the pipe promptly.
+        use std::io::Write;
+        let _ = out.flush();
+    }
+    if !streaming {
+        return Collected::Buffered {
+            hits,
+            total_files: resolve_total(),
+        };
+    }
+    let total_files = resolve_total();
+    let total_matches_at_least = seen.min(opts.take);
+    let truncated = seen >= opts.take;
+    if !opts.path_only_mode {
+        // Footer identical to the buffered renderer, plus a marker saying
+        // the rows above arrived in walk order, not sorted order.
+        let mut footer = if emitted == 0 {
+            if opts.limit_zero {
+                "[--limit 0: no matches scanned]\n".to_string()
+            } else if total_matches_at_least == 0 {
+                format!("[no matches across {total_files} files]\n")
+            } else {
+                footer_at_least(total_matches_at_least, opts.offset, 0, true)
+            }
+        } else {
+            let has_more = truncated || opts.offset + emitted < total_matches_at_least;
+            footer_at_least(total_matches_at_least, opts.offset, emitted, has_more)
+        };
+        if !footer.is_empty() {
+            if footer.ends_with('\n') {
+                footer.truncate(footer.len() - 1);
+                footer.push_str(" [streamed]\n");
+            } else {
+                footer.push_str(" [streamed]");
+            }
+            // The batch writer is already flushed above; write the footer
+            // through it so ordering on the pipe stays correct.
+            let mut out = out
+                .take()
+                .unwrap_or_else(|| std::io::BufWriter::new(std::io::stdout().lock()));
+            use std::io::Write;
+            let _ = out.write_all(footer.as_bytes());
+            let _ = out.flush();
+        }
+    }
+    Collected::Streamed {
+        total_matches_at_least,
+    }
+}
+
 pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     if args.needle.is_empty() {
         return Err(anyhow::anyhow!(
@@ -998,7 +1263,6 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     // walker yields absolute paths and `--root` was passed as `.` or relative.
     let compact_root = compact.then(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
 
-    let hits_mutex: Mutex<Vec<GrepHit>> = Mutex::new(Vec::new());
     let hit_counter = AtomicUsize::new(0);
     let file_counter = AtomicUsize::new(0);
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1007,6 +1271,16 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         .map(|n| n.get())
         .unwrap_or(2)
         .min(8);
+
+    // Bounded channel (fd: 2 x threads) between search workers and the
+    // printer: workers block when the printer falls behind instead of
+    // accumulating an unbounded hit Vec. The walk thread owns the sender,
+    // so the channel closes exactly when the walk ends.
+    let (hits_tx, hits_rx) = mpsc::sync_channel::<Vec<GrepHit>>(threads * 2);
+    // Text output streams (sort-or-stream deadline); JSON and --group keep
+    // the buffered path because their totals are part of the payload.
+    let stream_text = matches!(format, OutputFormat::Text) && !args.group;
+    let deadline = stream_deadline();
 
     // rg parity: --hidden disables the hidden-file filter, --no-ignore
     // disables gitignore/.ignore handling. `standard_filters(true)` is
@@ -1023,358 +1297,403 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             .threads(threads);
         b.build_parallel()
     };
-    walker.run(|| {
-        let matcher = &matcher;
-        let hits_mutex = &hits_mutex;
-        let hit_counter = &hit_counter;
-        let file_counter = &file_counter;
-        let stop = &stop;
-        let candidate_paths = &candidate_paths;
-        let bigram_idx = &bigram_idx;
-        let bigram_ordinals = &bigram_ordinals;
-        let globs = &globs;
-        let root = root.to_path_buf();
-        let (take, max_count) = (take, max_count);
-        let (before_context, after_context) = (before_context, after_context);
-        let (invert_match, only_matching, search_text) = (invert_match, only_matching, search_text);
-        let (files_with_matches, files_without_match) = (files_with_matches, files_without_match);
-        let rel_of = |p: &Path| -> PathBuf {
-            match &compact_root {
-                Some(r) => {
-                    let abs = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-                    abs.strip_prefix(r)
-                        .map(|rel| rel.to_path_buf())
-                        .unwrap_or_else(|_| p.to_path_buf())
-                }
-                None => p.to_path_buf(),
-            }
-        };
-        Box::new(move |entry| {
-            if stop.load(Ordering::Relaxed) {
-                return ignore::WalkState::Quit;
-            }
-            let Ok(e) = entry else {
-                return ignore::WalkState::Continue;
-            };
-            if !e.file_type().is_some_and(|t| t.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-            // Count every file we visit (only used when there's no cache, to
-            // derive the bug-18 denominator without a second walk).
-            file_counter.fetch_add(1, Ordering::Relaxed);
-            // Grab metadata from the DirEntry *before* consuming it via
-            // into_path() — on Windows this is served from the walker's
-            // cached FindNextFile attributes, not a fresh stat, so the
-            // bigram freshness check and the streaming-size decision below
-            // cost no extra syscall. Only fetched when actually needed.
-            let entry_metadata =
-                if candidate_paths.is_some() || files_with_matches || files_without_match {
-                    e.metadata().ok()
-                } else {
-                    None
-                };
-            let path = e.into_path();
-            // -g include/exclude filter (rg semantics) before any I/O.
-            if let Some(gf) = globs {
-                if !gf.matches(&root, &path) {
-                    return ignore::WalkState::Continue;
-                }
-            }
-            // Bigram prefilter: skip a file only when it is (a) not a
-            // candidate AND (b) provably unchanged since indexing. A file
-            // added or edited since indexing (even in place) may contain the
-            // needle, so it is force-scanned — this is what keeps the prefilter
-            // free of false negatives.
-            if let Some(cands) = candidate_paths {
-                let current = match (bigram_idx, bigram_ordinals, &entry_metadata) {
-                    (Some(idx), Some(ord), Some(meta)) => {
-                        idx.is_current_with_metadata(&path, ord, meta)
-                    }
-                    (Some(idx), Some(ord), None) => idx.is_current_at(&path, ord),
-                    _ => false,
-                };
-                if !cands.contains(&path) && current {
-                    return ignore::WalkState::Continue;
-                }
-            }
-
-            // files-with-matches / files-without-match: only need IF it
-            // matches. For a literal needle on a large file, stream chunks
-            // instead of loading the whole thing into RAM just to answer a
-            // yes/no question (matters for multi-GB logs/dumps).
-            if files_with_matches || files_without_match {
-                let is_large = entry_metadata
-                    .as_ref()
-                    .is_some_and(|m| m.len() >= STREAM_THRESHOLD);
-                let matched = match (is_large, matcher) {
-                    (
-                        true,
-                        Matcher::Literal {
-                            needle,
-                            case_insensitive,
-                            whole_word,
-                            ..
-                        },
-                    ) => {
-                        // Large-file streaming answers only the "does the raw
-                        // needle occur?" question. A `-w` query additionally
-                        // requires boundary checks, which need full-line
-                        // context around each candidate — not something the
-                        // chunk scanner can decide. Fall through to the exact
-                        // path whenever `-w` is on.
-                        if *whole_word {
-                            let Ok(Some(content)) = read_for_search(&path, search_text) else {
-                                return ignore::WalkState::Continue;
-                            };
-                            matcher.is_match(&content)
-                        } else {
-                            match stream_match_literal(
-                                &path,
-                                needle,
-                                *case_insensitive,
-                                search_text,
-                            ) {
-                                Some(m) => m,
-                                None => return ignore::WalkState::Continue, // binary or unreadable
-                            }
+    // Run the walk on a scoped thread so the main thread can receive hits
+    // and stream them; borrows of the search state live in this frame and
+    // the scope guarantees they outlive the walk thread.
+    let collected = std::thread::scope(|s| {
+        let walk = s.spawn(|| {
+            // Move the sender into the walk thread so the channel closes
+            // exactly when the walk ends; a borrowed sender would outlive
+            // the walk and `collect_hits` would block forever on `recv`.
+            let hits_tx = hits_tx;
+            walker.run(|| {
+                let matcher = &matcher;
+                let hits_tx = &hits_tx;
+                let hit_counter = &hit_counter;
+                let file_counter = &file_counter;
+                let stop = &stop;
+                let candidate_paths = &candidate_paths;
+                let bigram_idx = &bigram_idx;
+                let bigram_ordinals = &bigram_ordinals;
+                let globs = &globs;
+                let root = root.to_path_buf();
+                let (take, max_count) = (take, max_count);
+                let (before_context, after_context) = (before_context, after_context);
+                let (invert_match, only_matching, search_text) =
+                    (invert_match, only_matching, search_text);
+                let (files_with_matches, files_without_match) =
+                    (files_with_matches, files_without_match);
+                let rel_of = |p: &Path| -> PathBuf {
+                    match &compact_root {
+                        Some(r) => {
+                            let abs = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                            abs.strip_prefix(r)
+                                .map(|rel| rel.to_path_buf())
+                                .unwrap_or_else(|_| p.to_path_buf())
                         }
-                    }
-                    _ => {
-                        // Probe first: binaries (the bulk of a --no-ignore
-                        // build-output tree) and small files are fully decided
-                        // from the leading chunk, so only genuinely large text
-                        // files pay the second, full read.
-                        match read_prefix(&path, search_text) {
-                            Ok(None) => return ignore::WalkState::Continue, // binary/unreadable
-                            Ok(Some((prefix, true))) => matcher.is_match(&prefix),
-                            Ok(Some(_)) | Err(_) => {
-                                let Ok(Some(content)) = read_for_search(&path, search_text) else {
-                                    return ignore::WalkState::Continue;
-                                };
-                                matcher.is_match(&content)
-                            }
-                        }
+                        None => p.to_path_buf(),
                     }
                 };
-                let emit = if files_without_match {
-                    !matched
-                } else {
-                    matched
-                };
-                // --compact renders the -l path rows relative to the root too.
-                let disp_path = rel_of(&path);
-                if invert_match {
-                    // -v inverts the -l/--files-without-match sense too.
-                    let emit = !emit;
-                    if emit {
-                        push_path_hit(&disp_path, hits_mutex, hit_counter, stop, take);
+                Box::new(move |entry| {
+                    if stop.load(Ordering::Relaxed) {
+                        return ignore::WalkState::Quit;
                     }
-                } else if emit {
-                    push_path_hit(&disp_path, hits_mutex, hit_counter, stop, take);
-                }
-                return ignore::WalkState::Continue;
-            }
-
-            // Content mode (not -l/--files-without-match): needs the full
-            // buffer to resolve line numbers and context, so no streaming.
-            // Binary rejection still happens inside `read_for_search`, so a
-            // --no-ignore tree doesn't pay for binary content here either.
-            let Ok(Some(content)) = read_for_search(&path, search_text) else {
-                return ignore::WalkState::Continue;
-            };
-
-            // Newline index built once per file (rg builds its line table
-            // once per buffer too — rebuilding per match is O(matches × file)).
-            let newline_index: Option<NewlineIndex> = Some(NewlineIndex::build(&content));
-            // `line_hits` holds one entry per emitted display row: normally
-            // one row per line (matches merged), but `-o` needs one row per
-            // *match* even when several land on the same line, so a flat Vec
-            // (sorted by line at the end) replaces the old by-line map, which
-            // could only hold a single row per line.
-            let mut line_hits: Vec<LineHit> = Vec::new();
-            let newline_index = newline_index
-                .as_ref()
-                .expect("built above whenever a line-resolving branch runs");
-            if invert_match {
-                // -v: every NON-matching line is a hit (rg semantics).
-                // Fast path: when nothing in the file matches, every line is
-                // a hit — emit them directly without resolving match offsets
-                // through the newline index (and without building the matched
-                // set at all). This is the common case for selective needles
-                // (`-v nomatch` over a whole tree) and skips an O(matches)
-                // index pass plus a HashSet that would only ever be empty.
-                let text = String::from_utf8_lossy(&content);
-                if !matcher.is_match(&content) {
-                    for (idx, line_text) in text.lines().enumerate() {
-                        line_hits.push(((idx + 1) as u32, line_text.to_string(), Vec::new()));
-                        if line_hits.len() >= max_count {
-                            break;
-                        }
-                    }
-                } else {
-                    let matched_lines: std::collections::HashSet<u32> = matcher
-                        .find_iter(&content)
-                        .map(|(off, _)| newline_index.line_at(off).0)
-                        .collect();
-                    for (idx, line_text) in text.lines().enumerate() {
-                        let line = (idx + 1) as u32;
-                        if matched_lines.contains(&line) {
-                            continue;
-                        }
-                        line_hits.push((line, line_text.to_string(), Vec::new()));
-                        if line_hits.len() >= max_count {
-                            break;
-                        }
-                    }
-                }
-            } else if only_matching {
-                // -o: one row per match, showing only the matched text.
-                for (per_file, (off, end)) in matcher.find_iter(&content).enumerate() {
-                    if per_file >= max_count {
-                        break;
-                    }
-                    let (line, _) = newline_index.line_at(off);
-                    let snippet = &content[off.min(content.len())..end.min(content.len())];
-                    let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
-                    let range = if text.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![(0, text.len() as u32)]
+                    let Ok(e) = entry else {
+                        return ignore::WalkState::Continue;
                     };
-                    line_hits.push((line, text, range));
-                }
-            } else {
-                // Default: merge same-line matches into one row carrying all
-                // their ranges, keyed by line number.
-                let mut by_line: std::collections::BTreeMap<u32, (String, Vec<(u32, u32)>)> =
-                    std::collections::BTreeMap::new();
-                for (per_file, (off, end)) in matcher.find_iter(&content).enumerate() {
-                    if per_file >= max_count {
-                        break;
+                    if !e.file_type().is_some_and(|t| t.is_file()) {
+                        return ignore::WalkState::Continue;
                     }
-                    let (line, line_start) = newline_index.line_at(off);
-                    // Bug 16: multiline match → render the whole span.
-                    let multiline = end > off
-                        && end <= content.len()
-                        && memchr::memchr(b'\n', &content[off..end]).is_some();
-                    // Build the display text lazily: converting the whole
-                    // line per match is O(matches × line) — on a 51 MB
-                    // single line with 1,641 matches that was ~84 GB of
-                    // lossy copies (~170 s). Only the first match on a
-                    // line pays for the text; the rest just add a range.
-                    let entry = by_line.entry(line).or_insert_with(|| {
-                        let text = if multiline {
-                            String::from_utf8_lossy(&content[off..end]).replace('\n', "\\n")
+                    // Count every file we visit (only used when there's no cache, to
+                    // derive the bug-18 denominator without a second walk).
+                    file_counter.fetch_add(1, Ordering::Relaxed);
+                    // Grab metadata from the DirEntry *before* consuming it via
+                    // into_path() — on Windows this is served from the walker's
+                    // cached FindNextFile attributes, not a fresh stat, so the
+                    // bigram freshness check and the streaming-size decision below
+                    // cost no extra syscall. Only fetched when actually needed.
+                    let entry_metadata =
+                        if candidate_paths.is_some() || files_with_matches || files_without_match {
+                            e.metadata().ok()
                         } else {
-                            let slice = NewlineIndex::line_slice(&content, line_start);
-                            String::from_utf8_lossy(slice).into_owned()
+                            None
                         };
-                        (text, Vec::new())
-                    });
-                    let range = if multiline {
-                        // Escaped span length without building the string:
-                        // lossy span length + 1 per newline (`\n` → `\\n`).
-                        // Needed when the line already held a normal match
-                        // (then the entry text is the line, not the span).
-                        let span = &content[off..end];
-                        let n = String::from_utf8_lossy(span).len()
-                            + memchr::memchr_iter(b'\n', span).count();
-                        if n == 0 {
-                            None
+                    let path = e.into_path();
+                    // -g include/exclude filter (rg semantics) before any I/O.
+                    if let Some(gf) = globs {
+                        if !gf.matches(&root, &path) {
+                            return ignore::WalkState::Continue;
+                        }
+                    }
+                    // Bigram prefilter: skip a file only when it is (a) not a
+                    // candidate AND (b) provably unchanged since indexing. A file
+                    // added or edited since indexing (even in place) may contain the
+                    // needle, so it is force-scanned — this is what keeps the prefilter
+                    // free of false negatives.
+                    if let Some(cands) = candidate_paths {
+                        let current = match (bigram_idx, bigram_ordinals, &entry_metadata) {
+                            (Some(idx), Some(ord), Some(meta)) => {
+                                idx.is_current_with_metadata(&path, ord, meta)
+                            }
+                            (Some(idx), Some(ord), None) => idx.is_current_at(&path, ord),
+                            _ => false,
+                        };
+                        if !cands.contains(&path) && current {
+                            return ignore::WalkState::Continue;
+                        }
+                    }
+
+                    // files-with-matches / files-without-match: only need IF it
+                    // matches. For a literal needle on a large file, stream chunks
+                    // instead of loading the whole thing into RAM just to answer a
+                    // yes/no question (matters for multi-GB logs/dumps).
+                    if files_with_matches || files_without_match {
+                        let is_large = entry_metadata
+                            .as_ref()
+                            .is_some_and(|m| m.len() >= STREAM_THRESHOLD);
+                        let matched = match (is_large, matcher) {
+                            (
+                                true,
+                                Matcher::Literal {
+                                    needle,
+                                    case_insensitive,
+                                    whole_word,
+                                    ..
+                                },
+                            ) => {
+                                // Large-file streaming answers only the "does the raw
+                                // needle occur?" question. A `-w` query additionally
+                                // requires boundary checks, which need full-line
+                                // context around each candidate — not something the
+                                // chunk scanner can decide. Fall through to the exact
+                                // path whenever `-w` is on.
+                                if *whole_word {
+                                    let Ok(Some(content)) = read_for_search(&path, search_text)
+                                    else {
+                                        return ignore::WalkState::Continue;
+                                    };
+                                    matcher.is_match(&content)
+                                } else {
+                                    match stream_match_literal(
+                                        &path,
+                                        needle,
+                                        *case_insensitive,
+                                        search_text,
+                                    ) {
+                                        Some(m) => m,
+                                        None => return ignore::WalkState::Continue, // binary or unreadable
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Probe first: binaries (the bulk of a --no-ignore
+                                // build-output tree) and small files are fully decided
+                                // from the leading chunk, so only genuinely large text
+                                // files pay the second, full read.
+                                match read_prefix(&path, search_text) {
+                                    Ok(None) => return ignore::WalkState::Continue, // binary/unreadable
+                                    Ok(Some((prefix, true))) => matcher.is_match(&prefix),
+                                    Ok(Some(_)) | Err(_) => {
+                                        let Ok(Some(content)) = read_for_search(&path, search_text)
+                                        else {
+                                            return ignore::WalkState::Continue;
+                                        };
+                                        matcher.is_match(&content)
+                                    }
+                                }
+                            }
+                        };
+                        let emit = if files_without_match {
+                            !matched
                         } else {
-                            Some((0, n as u32))
+                            matched
+                        };
+                        // --compact renders the -l path rows relative to the root too.
+                        let disp_path = rel_of(&path);
+                        if invert_match {
+                            // -v inverts the -l/--files-without-match sense too.
+                            let emit = !emit;
+                            if emit {
+                                push_path_hit(&disp_path, hits_tx, hit_counter, stop, take);
+                            }
+                        } else if emit {
+                            push_path_hit(&disp_path, hits_tx, hit_counter, stop, take);
+                        }
+                        return ignore::WalkState::Continue;
+                    }
+
+                    // Content mode (not -l/--files-without-match): needs the full
+                    // buffer to resolve line numbers and context, so the file is
+                    // read whole (its hits still stream out per file).
+                    // Binary rejection still happens inside `read_for_search`, so a
+                    // --no-ignore tree doesn't pay for binary content here either.
+                    let Ok(Some(content)) = read_for_search(&path, search_text) else {
+                        return ignore::WalkState::Continue;
+                    };
+
+                    // Newline index built once per file (rg builds its line table
+                    // once per buffer too — rebuilding per match is O(matches × file)).
+                    let newline_index: Option<NewlineIndex> = Some(NewlineIndex::build(&content));
+                    // `line_hits` holds one entry per emitted display row: normally
+                    // one row per line (matches merged), but `-o` needs one row per
+                    // *match* even when several land on the same line, so a flat Vec
+                    // (sorted by line at the end) replaces the old by-line map, which
+                    // could only hold a single row per line.
+                    let mut line_hits: Vec<LineHit> = Vec::new();
+                    let newline_index = newline_index
+                        .as_ref()
+                        .expect("built above whenever a line-resolving branch runs");
+                    if invert_match {
+                        // -v: every NON-matching line is a hit (rg semantics).
+                        // Fast path: when nothing in the file matches, every line is
+                        // a hit — emit them directly without resolving match offsets
+                        // through the newline index (and without building the matched
+                        // set at all). This is the common case for selective needles
+                        // (`-v nomatch` over a whole tree) and skips an O(matches)
+                        // index pass plus a HashSet that would only ever be empty.
+                        let text = String::from_utf8_lossy(&content);
+                        if !matcher.is_match(&content) {
+                            for (idx, line_text) in text.lines().enumerate() {
+                                line_hits.push((
+                                    (idx + 1) as u32,
+                                    line_text.to_string(),
+                                    Vec::new(),
+                                ));
+                                if line_hits.len() >= max_count {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let matched_lines: std::collections::HashSet<u32> = matcher
+                                .find_iter(&content)
+                                .map(|(off, _)| newline_index.line_at(off).0)
+                                .collect();
+                            for (idx, line_text) in text.lines().enumerate() {
+                                let line = (idx + 1) as u32;
+                                if matched_lines.contains(&line) {
+                                    continue;
+                                }
+                                line_hits.push((line, line_text.to_string(), Vec::new()));
+                                if line_hits.len() >= max_count {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if only_matching {
+                        // -o: one row per match, showing only the matched text.
+                        for (per_file, (off, end)) in matcher.find_iter(&content).enumerate() {
+                            if per_file >= max_count {
+                                break;
+                            }
+                            let (line, _) = newline_index.line_at(off);
+                            let snippet = &content[off.min(content.len())..end.min(content.len())];
+                            let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
+                            let range = if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![(0, text.len() as u32)]
+                            };
+                            line_hits.push((line, text, range));
                         }
                     } else {
-                        let s = off.saturating_sub(line_start);
-                        let e = end.saturating_sub(line_start);
-                        let len = entry.0.len() as u32;
-                        if e > s {
-                            Some((s.min(len as usize) as u32, e.min(len as usize) as u32))
-                        } else {
-                            None
+                        // Default: merge same-line matches into one row carrying all
+                        // their ranges, keyed by line number.
+                        let mut by_line: std::collections::BTreeMap<
+                            u32,
+                            (String, Vec<(u32, u32)>),
+                        > = std::collections::BTreeMap::new();
+                        for (per_file, (off, end)) in matcher.find_iter(&content).enumerate() {
+                            if per_file >= max_count {
+                                break;
+                            }
+                            let (line, line_start) = newline_index.line_at(off);
+                            // Bug 16: multiline match → render the whole span.
+                            let multiline = end > off
+                                && end <= content.len()
+                                && memchr::memchr(b'\n', &content[off..end]).is_some();
+                            // Build the display text lazily: converting the whole
+                            // line per match is O(matches × line) — on a 51 MB
+                            // single line with 1,641 matches that was ~84 GB of
+                            // lossy copies (~170 s). Only the first match on a
+                            // line pays for the text; the rest just add a range.
+                            let entry = by_line.entry(line).or_insert_with(|| {
+                                let text = if multiline {
+                                    String::from_utf8_lossy(&content[off..end]).replace('\n', "\\n")
+                                } else {
+                                    let slice = NewlineIndex::line_slice(&content, line_start);
+                                    String::from_utf8_lossy(slice).into_owned()
+                                };
+                                (text, Vec::new())
+                            });
+                            let range = if multiline {
+                                // Escaped span length without building the string:
+                                // lossy span length + 1 per newline (`\n` → `\\n`).
+                                // Needed when the line already held a normal match
+                                // (then the entry text is the line, not the span).
+                                let span = &content[off..end];
+                                let n = String::from_utf8_lossy(span).len()
+                                    + memchr::memchr_iter(b'\n', span).count();
+                                if n == 0 {
+                                    None
+                                } else {
+                                    Some((0, n as u32))
+                                }
+                            } else {
+                                let s = off.saturating_sub(line_start);
+                                let e = end.saturating_sub(line_start);
+                                let len = entry.0.len() as u32;
+                                if e > s {
+                                    Some((s.min(len as usize) as u32, e.min(len as usize) as u32))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(r) = range {
+                                entry.1.push(r);
+                            }
                         }
+                        line_hits = by_line
+                            .into_iter()
+                            .map(|(line, (text, ranges))| (line, text, ranges))
+                            .collect();
+                    }
+
+                    if line_hits.is_empty() {
+                        return ignore::WalkState::Continue;
+                    }
+
+                    // Only split into a line vec when context was actually requested —
+                    // it's an extra pass over the file that most callers don't need.
+                    let file_lines: Vec<&str> = if before_context > 0 || after_context > 0 {
+                        std::str::from_utf8(&content)
+                            .map(|s| s.lines().collect())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     };
-                    if let Some(r) = range {
-                        entry.1.push(r);
-                    }
-                }
-                line_hits = by_line
-                    .into_iter()
-                    .map(|(line, (text, ranges))| (line, text, ranges))
-                    .collect();
-            }
+                    let context_slice =
+                        |line: u32, before: usize, after: usize| -> (Vec<String>, Vec<String>) {
+                            if file_lines.is_empty() {
+                                return (Vec::new(), Vec::new());
+                            }
+                            let idx = line.saturating_sub(1) as usize; // 0-based
+                            let start = idx.saturating_sub(before);
+                            let ctx_before = file_lines[start..idx]
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect();
+                            let end = (idx + 1 + after).min(file_lines.len());
+                            let ctx_after = file_lines[(idx + 1).min(file_lines.len())..end]
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect();
+                            (ctx_before, ctx_after)
+                        };
 
-            if line_hits.is_empty() {
-                return ignore::WalkState::Continue;
-            }
-
-            // Only split into a line vec when context was actually requested —
-            // it's an extra pass over the file that most callers don't need.
-            let file_lines: Vec<&str> = if before_context > 0 || after_context > 0 {
-                std::str::from_utf8(&content)
-                    .map(|s| s.lines().collect())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let context_slice =
-                |line: u32, before: usize, after: usize| -> (Vec<String>, Vec<String>) {
-                    if file_lines.is_empty() {
-                        return (Vec::new(), Vec::new());
-                    }
-                    let idx = line.saturating_sub(1) as usize; // 0-based
-                    let start = idx.saturating_sub(before);
-                    let ctx_before = file_lines[start..idx]
-                        .iter()
-                        .map(|s| s.to_string())
+                    // --compact stores the display-relative path at hit time so the
+                    // renderer needs no root; non-compact keeps absolute paths.
+                    let disp_path = rel_of(&path).to_string_lossy().into_owned();
+                    let local_hits: Vec<GrepHit> = line_hits
+                        .into_iter()
+                        .map(|(line, text, match_ranges)| {
+                            let (context_before, context_after) =
+                                context_slice(line, before_context, after_context);
+                            GrepHit {
+                                path: disp_path.clone(),
+                                line,
+                                text,
+                                match_ranges,
+                                context_before,
+                                context_after,
+                            }
+                        })
                         .collect();
-                    let end = (idx + 1 + after).min(file_lines.len());
-                    let ctx_after = file_lines[(idx + 1).min(file_lines.len())..end]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect();
-                    (ctx_before, ctx_after)
-                };
 
-            // --compact stores the display-relative path at hit time so the
-            // renderer needs no root; non-compact keeps absolute paths.
-            let disp_path = rel_of(&path).to_string_lossy().into_owned();
-            let local_hits: Vec<GrepHit> = line_hits
-                .into_iter()
-                .map(|(line, text, match_ranges)| {
-                    let (context_before, context_after) =
-                        context_slice(line, before_context, after_context);
-                    GrepHit {
-                        path: disp_path.clone(),
-                        line,
-                        text,
-                        match_ranges,
-                        context_before,
-                        context_after,
-                    }
-                })
-                .collect();
-
-            let prior = hit_counter.fetch_add(local_hits.len(), Ordering::Relaxed);
-            if prior >= take {
-                stop.store(true, Ordering::Relaxed);
-                return ignore::WalkState::Quit;
-            }
-
-            if let Ok(mut guard) = hits_mutex.lock() {
-                for h in local_hits {
-                    if guard.len() >= take {
+                    let prior = hit_counter.fetch_add(local_hits.len(), Ordering::Relaxed);
+                    if prior >= take {
                         stop.store(true, Ordering::Relaxed);
                         return ignore::WalkState::Quit;
                     }
-                    guard.push(h);
-                }
-            }
-            ignore::WalkState::Continue
-        })
+
+                    // A failed send means the receiver is gone; drop the batch.
+                    // Overshoot past `take` is fine: the receiver truncates.
+                    let _ = hits_tx.send(local_hits);
+                    ignore::WalkState::Continue
+                })
+            })
+        });
+        let out = collect_hits(
+            hits_rx,
+            CollectOpts {
+                deadline,
+                stream_text,
+                take,
+                offset,
+                limit,
+                compact,
+                null_sep,
+                max_columns,
+                path_only_mode,
+                limit_zero,
+                total_files_hint: total_files,
+            },
+            &file_counter,
+        );
+        let _ = walk.join();
+        out
     });
 
-    let mut hits = hits_mutex.into_inner().unwrap_or_default();
+    let (mut hits, total_files) = match collected {
+        Collected::Buffered { hits, total_files } => (hits, total_files),
+        Collected::Streamed {
+            total_matches_at_least,
+        } => {
+            if exit_no_match && total_matches_at_least == 0 {
+                exit_no_match_code();
+            }
+            return Ok(());
+        }
+    };
     hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
     // We stopped scanning at `take` (= offset + limit), so anything found up
     // to that cutoff is either the exact total (fewer than `take`) or a lower
@@ -1411,15 +1730,6 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             hits.split_off(offset)
         };
     }
-
-    // Resolve the real file count before any renderer uses it. Without a
-    // bigram cache `total_files` is usize::MAX and the real count comes
-    // from `file_counter` filled during the fused walk.
-    let total_files = if total_files == usize::MAX {
-        file_counter.load(Ordering::Relaxed)
-    } else {
-        total_files
-    };
 
     // When --group is set, emit symbol-grouped output instead
     if args.group {
@@ -1475,19 +1785,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         let result = super::emit(format, &payload, |p| {
             let mut out = String::new();
             for h in &p.hits {
-                if h.line == 0 {
-                    // -l path-only row (relativized by `rel_of` when compact).
-                    out.push_str(&h.path);
-                    out.push(if null_sep { '\0' } else { '\n' });
-                } else {
-                    let (text, _) = truncate_display(&h.text, &h.match_ranges, max_columns);
-                    out.push_str(&h.path);
-                    out.push(':');
-                    out.push_str(&h.line.to_string());
-                    out.push_str(": ");
-                    out.push_str(&text);
-                    out.push('\n');
-                }
+                out.push_str(&render_hit_compact(h, null_sep, max_columns));
             }
             if path_only_mode {
                 // Bare paths only — no footer, no "[no matches]" noise.
@@ -1538,38 +1836,8 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     };
     let result = super::emit(format, &payload, |p| {
         let mut out = String::new();
-        let path_spec = super::render::path_spec();
-        let line_spec = super::render::line_spec();
         for h in &p.hits {
-            if h.line == 0 {
-                out.push_str(&super::render::colorize(&h.path, &path_spec));
-                out.push(if null_sep { '\0' } else { '\n' });
-            } else {
-                for c in &h.context_before {
-                    let (c, _) = truncate_display(c, &[], max_columns);
-                    out.push_str(&super::render::colorize(&h.path, &path_spec));
-                    out.push('-');
-                    out.push_str(&c);
-                    out.push('\n');
-                }
-                let (text, ranges) = truncate_display(&h.text, &h.match_ranges, max_columns);
-                out.push_str(&super::render::colorize(&h.path, &path_spec));
-                out.push(':');
-                out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
-                out.push_str(": ");
-                out.push_str(&super::render::colorize_matches(&text, &ranges));
-                out.push('\n');
-                for c in &h.context_after {
-                    let (c, _) = truncate_display(c, &[], max_columns);
-                    out.push_str(&super::render::colorize(&h.path, &path_spec));
-                    out.push('-');
-                    out.push_str(&c);
-                    out.push('\n');
-                }
-                if !h.context_before.is_empty() || !h.context_after.is_empty() {
-                    out.push_str("--\n");
-                }
-            }
+            out.push_str(&render_hit_verbose(h, null_sep, max_columns));
         }
         if path_only_mode {
             // Bare paths only — no footer, no "[no matches]" noise.
