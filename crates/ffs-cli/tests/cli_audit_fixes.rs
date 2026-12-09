@@ -104,7 +104,7 @@ fn find_fuzzy_ranks_main_first_and_rejects_junk() {
     let matches = v["matches"].as_array().unwrap();
     assert!(!matches.is_empty(), "got: {v}");
     assert!(
-        matches[0].as_str().unwrap().ends_with("src/main.txt"),
+        Path::new(matches[0].as_str().unwrap()).ends_with(Path::new("src").join("main.txt")),
         "got: {v}"
     );
     let v = run_json(tmp.path(), &["find", "hello"]);
