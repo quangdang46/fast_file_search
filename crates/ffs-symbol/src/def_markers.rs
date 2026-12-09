@@ -160,12 +160,12 @@ fn rust_markers(b: &[u8]) -> bool {
             return true;
         }
     }
-    if keyword_name_then(b, b"struct", &[b'{', b'(', b';', b'<'])
-        || keyword_name_then(b, b"enum", &[b'{', b'<'])
-        || keyword_name_then(b, b"trait", &[b'{', b'<', b':', b'+', b'='])
-        || keyword_name_then(b, b"mod", &[b';', b'{'])
-        || keyword_name_then(b, b"type", &[b'=', b'<'])
-        || keyword_name_then(b, b"const", &[b':', b'='])
+    if keyword_name_then(b, b"struct", b"{(;<")
+        || keyword_name_then(b, b"enum", b"{<")
+        || keyword_name_then(b, b"trait", b"{<:+=")
+        || keyword_name_then(b, b"mod", b";{")
+        || keyword_name_then(b, b"type", b"=<")
+        || keyword_name_then(b, b"const", b":=")
     {
         return true;
     }
@@ -367,15 +367,13 @@ pub(crate) fn may_contain_definitions(lang: Lang, content: &str) -> bool {
         Lang::Java => class_like_markers(b, &[b"class", b"interface", b"enum", b"record"]),
         // C: only `typedef` (type_definition) and functions are indexed;
         // struct/enum specifiers alone yield no symbols.
-        Lang::C => {
-            memchr::memmem::find(b, b"typedef").is_some() || has_paren_close_then(b, &[b'{', b';'])
-        }
+        Lang::C => memchr::memmem::find(b, b"typedef").is_some() || has_paren_close_then(b, b"{;"),
         Lang::Cpp => {
             memchr::memmem::find(b, b"typedef").is_some()
                 || memchr::memmem::find(b, b"using").is_some()
                 || keyword_ends(b, b"class").any(|i| brace_window(b, i, 256))
                 || keyword_ends(b, b"namespace").any(|i| brace_window(b, i, 256))
-                || has_paren_close_then(b, &[b'{', b';'])
+                || has_paren_close_then(b, b"{;")
         }
         Lang::CSharp => class_like_markers(b, &[b"class", b"interface", b"enum"]),
         // Unaudited grammars: always parse, current behavior.
