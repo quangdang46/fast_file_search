@@ -140,7 +140,7 @@ curl -fsSL "https://raw.githubusercontent.com/quangdang46/fast_file_search/main/
 # Windows PowerShell
 irm https://raw.githubusercontent.com/quangdang46/fast_file_search/main/install.ps1 | iex
 
-# From source
+# From source — see [Building from source](#building-from-source)
 cargo build --release -p ffs-cli
 ./target/release/ffs --version
 ```
@@ -150,6 +150,65 @@ The installers detect platform, fetch the matching release binary, verify SHA-25
 ### Supported platforms
 
 Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64/aarch64
+
+---
+
+## Building from source
+
+A bare machine needs three things. The default build enables the `zlob`
+feature, and `zlob` is what pulls in the other two — so a missing Zig or
+libclang fails the build late, after minutes of compiling dependencies.
+
+| Tool | Why it is needed | Version |
+|------|------------------|---------|
+| Rust (via rustup) | The implementation language. `rust-toolchain.toml` pins stable plus `clippy`, `rustfmt`, `llvm-tools`, `rust-src`, `rust-analyzer`, which rustup installs automatically. | stable |
+| Zig | Compiles `zlob`, the fast glob library behind the default `zlob` feature. The build fails without it. | **0.16.0** (pinned in CI) |
+| libclang | `bindgen` — a build dependency of `zlob` — needs it to generate FFI bindings. | any recent version |
+| A C linker (`cc`) | Links the final binary. | system default |
+
+```bash
+# Rust (all platforms) — https://rustup.rs
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# Windows: download and run rustup-init.exe from https://rustup.rs
+
+# Zig 0.16.0 — download the tarball/zip for your platform from
+# https://ziglang.org/download/0.16.0/ and put it on PATH, e.g. Linux x86_64:
+curl -LO https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+tar -xf zig-x86_64-linux-0.16.0.tar.xz
+export PATH="$PWD/zig-x86_64-linux-0.16.0:$PATH"
+# macOS: `brew install zig` works too — check `zig version` prints 0.16.0.
+# Windows: unzip zig-x86_64-windows-0.16.0.zip and add it to PATH.
+zig version  # must print 0.16.0
+
+# libclang
+sudo apt-get install libclang-dev   # Debian / Ubuntu
+sudo dnf install clang-devel        # Fedora / RHEL
+sudo pacman -S clang                # Arch
+xcode-select --install              # macOS (Xcode Command Line Tools)
+# Windows: install LLVM from https://releases.llvm.org/download.html
+# and set LIBCLANG_PATH to C:\Program Files\LLVM\bin
+```
+
+Then build:
+
+```bash
+make build            # cargo build --release --features zlob
+./target/release/ffs --version
+```
+
+A first release build takes a while (tens of minutes on a small VM — most of
+it is compiling dependencies); later builds are incremental.
+
+### Bare machines: skip Zig and libclang
+
+If you cannot install Zig or libclang, build without the default `zlob`
+feature. Glob matching falls back to `globset` (pure Rust); everything else
+is identical:
+
+```bash
+cargo build --release -p ffs-cli --no-default-features
+./target/release/ffs --version
+```
 
 ---
 
