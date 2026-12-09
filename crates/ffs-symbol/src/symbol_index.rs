@@ -329,6 +329,14 @@ impl SymbolIndex {
             return 0;
         };
 
+        // Skip the parse when no valid definition can occur in the file:
+        // tree-sitter error recovery on invalid input is ~10x slower per
+        // byte than on valid code, and indexing word salad never finished
+        // (#137). Error-recovery phantoms from invalid syntax drop too.
+        if !crate::def_markers::may_contain_definitions(lang, content) {
+            return 0;
+        }
+
         // Parse before claiming the path so failures leave no `files` entry —
         // `files` then only tracks indexed files and the `files_indexed`
         // recount in `drop_files` stays consistent.
@@ -524,6 +532,42 @@ mod tests {
         let n = idx.index_file(f.path(), mtime, &content);
         assert_eq!(n, 0);
         assert_eq!(idx.lookup_exact("alpha").len(), 1);
+    }
+
+    #[test]
+    fn skips_word_salad_without_definitions() {
+        // #137: syntactically-invalid word salad must not be parsed at all.
+        let salad = "request variable zeta iota router use token middleware kappa phi \
+            thread router upsilon nu psi request thread enum search phi runtime token \
+            queue const omicron mod token sigma channel scheduler mutex theta kappa mu \
+            runtime tau index iota trait beta response channel middleware search enum \
+            rho lambda impl buffer queue cache token delta scheduler static writer \
+            impl worker impl mod lexer alpha compiler function eta use xi return \
+            lexer match response token variable mut struct index return socket server \
+            const router function theta mutex struct response pi epsilon xi beta";
+        for ext in ["rs", "py", "js", "go"] {
+            let f = touch_file(salad, ext);
+            let idx = SymbolIndex::new();
+            let mtime = std::fs::metadata(f.path()).unwrap().modified().unwrap();
+            let content = std::fs::read_to_string(f.path()).unwrap();
+            assert_eq!(idx.index_file(f.path(), mtime, &content), 0, "{ext}");
+            assert_eq!(idx.symbols_indexed(), 0, "{ext}");
+        }
+    }
+
+    #[test]
+    fn indexes_real_definition_among_salad() {
+        let salad = "request variable zeta iota router use token middleware kappa phi \
+            thread router upsilon nu psi request thread enum search phi runtime token \
+            queue const omicron mod token sigma channel scheduler mutex theta";
+        let content = format!("fn alpha() {{}}\n{salad}\nfn beta() {{}}\n");
+        let f = touch_file(&content, "rs");
+        let idx = SymbolIndex::new();
+        let mtime = std::fs::metadata(f.path()).unwrap().modified().unwrap();
+        let n = idx.index_file(f.path(), mtime, &content);
+        assert_eq!(n, 2);
+        assert_eq!(idx.lookup_exact("alpha").len(), 1);
+        assert_eq!(idx.lookup_exact("beta").len(), 1);
     }
 
     #[test]
