@@ -15,6 +15,7 @@
 pub mod artifact;
 pub mod batch;
 pub mod bloom;
+pub mod def_markers;
 pub mod detection;
 pub mod lang;
 pub mod outline;
