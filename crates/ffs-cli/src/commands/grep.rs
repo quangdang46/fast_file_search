@@ -856,8 +856,8 @@ impl Iterator for CaseInsensitiveLiteralIter<'_> {
 
 /// Precomputed newline index for O(log n) byte-to-line mapping.
 ///
-/// Builds once per file; each `byte_to_line` call becomes binary search
-/// over sorted newline positions — critical for hit-dense patterns.
+/// Builds once per file; each lookup is a binary search over sorted
+/// newline positions — critical for hit-dense patterns.
 struct NewlineIndex {
     /// Byte offsets of each `\n` in the haystack, sorted ascending.
     positions: Vec<usize>,
@@ -869,8 +869,12 @@ impl NewlineIndex {
         Self { positions }
     }
 
-    /// Map a byte offset to `(1-based line number, byte offset of line start, line slice)`.
-    fn byte_to_line<'a>(&self, haystack: &'a [u8], offset: usize) -> (u32, usize, &'a [u8]) {
+    /// Map a byte offset to `(1-based line number, byte offset of line
+    /// start)`. Binary search only — no scan of the line itself, so this
+    /// stays O(log n) even on a 50 MB single line. Callers that also need
+    /// the line bytes must resolve them once per distinct line via
+    /// [`NewlineIndex::line_slice`], never once per match.
+    fn line_at(&self, offset: usize) -> (u32, usize) {
         // Binary search: find the last newline position <= offset.
         // The number of newlines before `offset` gives us the 0-based line index.
         let idx = match self.positions.binary_search(&offset) {
@@ -883,12 +887,17 @@ impl NewlineIndex {
         } else {
             self.positions[idx - 1] + 1
         };
-        let line_end = haystack[line_start..]
-            .iter()
-            .position(|&b| b == b'\n')
+        (line, line_start)
+    }
+
+    /// The bytes of the line starting at `line_start` (up to the next
+    /// newline or EOF). One SIMD scan per call — call only once per
+    /// distinct line, not once per match.
+    fn line_slice<'a>(haystack: &'a [u8], line_start: usize) -> &'a [u8] {
+        let line_end = memchr::memchr(b'\n', &haystack[line_start..])
             .map(|p| line_start + p)
             .unwrap_or(haystack.len());
-        (line, line_start, &haystack[line_start..line_end])
+        &haystack[line_start..line_end]
     }
 }
 
@@ -1205,7 +1214,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                 } else {
                     let matched_lines: std::collections::HashSet<u32> = matcher
                         .find_iter(&content)
-                        .map(|(off, _)| newline_index.byte_to_line(&content, off).0)
+                        .map(|(off, _)| newline_index.line_at(off).0)
                         .collect();
                     for (idx, line_text) in text.lines().enumerate() {
                         let line = (idx + 1) as u32;
@@ -1224,7 +1233,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                     if per_file >= max_count {
                         break;
                     }
-                    let (line, _, _) = newline_index.byte_to_line(&content, off);
+                    let (line, _) = newline_index.line_at(off);
                     let snippet = &content[off.min(content.len())..end.min(content.len())];
                     let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
                     let range = if text.is_empty() {
@@ -1243,33 +1252,48 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                     if per_file >= max_count {
                         break;
                     }
-                    let (line, line_start, slice) = newline_index.byte_to_line(&content, off);
+                    let (line, line_start) = newline_index.line_at(off);
                     // Bug 16: multiline match → render the whole span.
-                    let (text, range) = if end > off
+                    let multiline = end > off
                         && end <= content.len()
-                        && content[off..end].contains(&b'\n')
-                    {
-                        let snippet = &content[off..end];
-                        let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
-                        let range = if text.is_empty() {
+                        && memchr::memchr(b'\n', &content[off..end]).is_some();
+                    // Build the display text lazily: converting the whole
+                    // line per match is O(matches × line) — on a 51 MB
+                    // single line with 1,641 matches that was ~84 GB of
+                    // lossy copies (~170 s). Only the first match on a
+                    // line pays for the text; the rest just add a range.
+                    let entry = by_line.entry(line).or_insert_with(|| {
+                        let text = if multiline {
+                            String::from_utf8_lossy(&content[off..end]).replace('\n', "\\n")
+                        } else {
+                            let slice = NewlineIndex::line_slice(&content, line_start);
+                            String::from_utf8_lossy(slice).into_owned()
+                        };
+                        (text, Vec::new())
+                    });
+                    let range = if multiline {
+                        // Escaped span length without building the string:
+                        // lossy span length + 1 per newline (`\n` → `\\n`).
+                        // Needed when the line already held a normal match
+                        // (then the entry text is the line, not the span).
+                        let span = &content[off..end];
+                        let n = String::from_utf8_lossy(span).len()
+                            + memchr::memchr_iter(b'\n', span).count();
+                        if n == 0 {
                             None
                         } else {
-                            Some((0, text.len() as u32))
-                        };
-                        (text, range)
+                            Some((0, n as u32))
+                        }
                     } else {
-                        let text = String::from_utf8_lossy(slice).into_owned();
                         let s = off.saturating_sub(line_start);
                         let e = end.saturating_sub(line_start);
-                        let len = text.len() as u32;
-                        let range = if e > s {
+                        let len = entry.0.len() as u32;
+                        if e > s {
                             Some((s.min(len as usize) as u32, e.min(len as usize) as u32))
                         } else {
                             None
-                        };
-                        (text, range)
+                        }
                     };
-                    let entry = by_line.entry(line).or_insert_with(|| (text, Vec::new()));
                     if let Some(r) = range {
                         entry.1.push(r);
                     }
@@ -1978,15 +2002,14 @@ mod tests {
     }
 
     #[test]
-    fn byte_to_line_basic() {
+    fn line_at_basic() {
         let h = b"first\nsecond\nthird\n";
         let idx = NewlineIndex::build(h);
-        assert_eq!(idx.byte_to_line(h, 0).0, 1);
-        assert_eq!(idx.byte_to_line(h, 6).0, 2);
-        assert_eq!(idx.byte_to_line(h, 13).0, 3);
-        // line_start follows the last newline before the offset
-        assert_eq!(idx.byte_to_line(h, 6).1, 6);
-        assert_eq!(idx.byte_to_line(h, 13).1, 13);
+        assert_eq!(idx.line_at(0), (1, 0));
+        assert_eq!(idx.line_at(6), (2, 6));
+        assert_eq!(idx.line_at(13), (3, 13));
+        assert_eq!(NewlineIndex::line_slice(h, 6), b"second");
+        assert_eq!(NewlineIndex::line_slice(h, 13), b"third");
     }
 
     // ── find_in_chunk ───────────────────────────────────────────────────

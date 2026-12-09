@@ -147,7 +147,7 @@ impl NewlineIndex {
         }
     }
 
-    fn byte_to_line<'a>(&self, haystack: &'a [u8], offset: usize) -> (u32, usize, &'a [u8]) {
+    fn line_at(&self, offset: usize) -> (u32, usize) {
         let idx = match self.positions.binary_search(&offset) {
             Ok(i) => i + 1,
             Err(i) => i,
@@ -158,12 +158,17 @@ impl NewlineIndex {
         } else {
             self.positions[idx - 1] + 1
         };
-        let line_end = haystack[line_start..]
-            .iter()
-            .position(|&b| b == b'\n')
+        (line, line_start)
+    }
+
+    /// The bytes of the line starting at `line_start` (up to the next
+    /// newline or EOF). One SIMD scan per call — call only once per
+    /// distinct line, not once per match.
+    fn line_slice<'a>(haystack: &'a [u8], line_start: usize) -> &'a [u8] {
+        let line_end = memchr::memchr(b'\n', &haystack[line_start..])
             .map(|p| line_start + p)
             .unwrap_or(haystack.len());
-        (line, line_start, &haystack[line_start..line_end])
+        &haystack[line_start..line_end]
     }
 }
 
@@ -259,11 +264,12 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             if per_file >= max_count {
                 break;
             }
-            let (line, line_start, slice) = newline_index.byte_to_line(&content, mat.start());
+            let (line, line_start) = newline_index.line_at(mat.start());
             let pat = patterns[mat.pattern().as_usize()].clone();
             let entry = by_line.entry(line).or_insert_with(|| {
                 (
-                    String::from_utf8_lossy(slice).into_owned(),
+                    String::from_utf8_lossy(NewlineIndex::line_slice(&content, line_start))
+                        .into_owned(),
                     Vec::new(),
                     Vec::new(),
                 )
