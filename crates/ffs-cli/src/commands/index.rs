@@ -49,9 +49,14 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
 
     let engine = Engine::default();
     let report = engine.index(root);
-    let cache_written = cache
-        .write_symbol_index(&engine.handles.symbols, root)
-        .is_ok();
+    // A failed cache write is a failure of the command, not a warning:
+    // exit non-zero so scripts don't mistake a lost index for success.
+    let cache_written = match cache.write_symbol_index(&engine.handles.symbols, root) {
+        Ok(()) => true,
+        Err(e) => {
+            return Err(anyhow::anyhow!("failed to write symbol cache: {e:#}"));
+        }
+    };
 
     // Build the bigram prefilter from the same set of paths the engine
     // just walked. Reading content twice is unfortunate but keeps the
@@ -59,7 +64,12 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     // dominated by FS cache hits from the first pass.
     let walk_paths = super::walk_files(root);
     let bigram = GrepBigram::build(&walk_paths);
-    let bigram_cache_written = cache.write_bigram_index(&bigram).is_ok();
+    let bigram_cache_written = match cache.write_bigram_index(&bigram) {
+        Ok(()) => true,
+        Err(e) => {
+            return Err(anyhow::anyhow!("failed to write bigram cache: {e:#}"));
+        }
+    };
 
     let payload = IndexOutput {
         files_visited: report.files_visited,

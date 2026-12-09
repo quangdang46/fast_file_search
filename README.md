@@ -46,7 +46,12 @@ ffs deps path/to/file.rs --format json
 **Output conventions**
 - stdout = structured data (JSON or text)
 - stderr = diagnostics, warnings
-- exit 0 = success
+- exit 0 = success — including "no matches" for `grep` (a search that ran
+  cleanly but found nothing is not an error); pass
+  `grep --exit-no-match` to exit 1 on no-match, like `rg`
+- exit 1 = runtime error (bad regex with `-r`, empty needle, bad `--root`,
+  failed `ffs index` cache write, …)
+- exit 2 = usage error (bad flags / arguments, from clap)
 
 **MCP tools exposed:** `ffs_find`, `ffs_grep`, `ffs_multi_grep`, `ffs_symbol`, `ffs_callers`, `ffs_callees`, `ffs_refs`, `ffs_flow`, `ffs_impact`, `ffs_outline`, `ffs_siblings`, `ffs_deps`, `ffs_map`, `ffs_overview`, `ffs_read`
 

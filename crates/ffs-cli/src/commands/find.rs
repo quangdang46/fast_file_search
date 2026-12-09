@@ -44,6 +44,19 @@ pub struct Args {
     #[arg(long)]
     pub no_fuzzy: bool,
 
+    /// Search hidden files and directories (like `rg --hidden`).
+    #[arg(long)]
+    pub hidden: bool,
+
+    /// Don't respect `.gitignore` / `.ignore` files (like `rg --no-ignore`).
+    #[arg(long)]
+    pub no_ignore: bool,
+
+    /// Print results separated by NUL bytes instead of newlines, and omit
+    /// the footer (for safe piping to `xargs -0` with newline filenames).
+    #[arg(short = '0', long)]
+    pub null: bool,
+
     /// Search mode: files, directories, or mixed (both).
     #[arg(long, value_enum, default_value_t = SearchMode::Files)]
     pub mode: SearchMode,
@@ -104,7 +117,27 @@ fn resolve_scopes(scopes: &[PathBuf], root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Path to match against: the path relative to its scope (the search
+/// root), never the absolute path — a needle matching a root-path
+/// component (e.g. `find tree` from inside `/tmp/…/tree`) must not match
+/// every file. Falls back to the full path when stripping fails.
+fn rel_str(scope: &Path, p: &Path) -> String {
+    p.strip_prefix(scope)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub(crate) fn search_matches(scopes: &[PathBuf], needle: &str) -> Vec<String> {
+    search_matches_opts(scopes, needle, false, false)
+}
+
+pub(crate) fn search_matches_opts(
+    scopes: &[PathBuf],
+    needle: &str,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<String> {
     let smart_case = needle.chars().any(|c| c.is_uppercase());
     let needle_norm = if smart_case {
         needle.to_string()
@@ -114,12 +147,14 @@ pub(crate) fn search_matches(scopes: &[PathBuf], needle: &str) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut all: Vec<String> = Vec::new();
     for scope in scopes {
-        for p in super::walk_files(scope) {
+        for p in super::walk_files_opts(scope, hidden, no_ignore) {
             let Some(s) = p.to_str() else { continue };
+            // Match against the scope-relative path, not the absolute one.
+            let rel = rel_str(scope, &p);
             let hit = if smart_case {
-                s.contains(needle_norm.as_str())
+                rel.contains(needle_norm.as_str())
             } else {
-                s.to_lowercase().contains(needle_norm.as_str())
+                rel.to_lowercase().contains(needle_norm.as_str())
             };
             if hit && seen.insert(s.to_string()) {
                 all.push(s.to_string());
@@ -131,23 +166,34 @@ pub(crate) fn search_matches(scopes: &[PathBuf], needle: &str) -> Vec<String> {
 }
 
 pub(crate) fn fuzzy_search_matches(scopes: &[PathBuf], needle: &str) -> Vec<String> {
-    let mut all_paths: Vec<String> = Vec::new();
+    fuzzy_search_matches_opts(scopes, needle, false, false)
+}
+
+pub(crate) fn fuzzy_search_matches_opts(
+    scopes: &[PathBuf],
+    needle: &str,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<String> {
+    // Haystacks are scope-relative paths, so root components can no longer
+    // contribute matching letters; results are ranked basename-first.
+    let mut entries: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for scope in scopes {
-        for p in super::walk_files(scope) {
+        for p in super::walk_files_opts(scope, hidden, no_ignore) {
             if let Some(s) = p.to_str() {
                 if seen.insert(s.to_string()) {
-                    all_paths.push(s.to_string());
+                    entries.push((s.to_string(), rel_str(scope, &p)));
                 }
             }
         }
     }
 
-    if all_paths.is_empty() {
+    if entries.is_empty() {
         return Vec::new();
     }
 
-    let haystacks: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+    let haystacks: Vec<&str> = entries.iter().map(|(_, rel)| rel.as_str()).collect();
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
@@ -167,23 +213,60 @@ pub(crate) fn fuzzy_search_matches(scopes: &[PathBuf], needle: &str) -> Vec<Stri
     let top_score = matches.iter().map(|m| m.score).max().unwrap_or(0);
     let score_floor = (top_score as f64 * 0.5) as u16;
 
-    matches
+    // Keep a match only when the needle's characters appear in order in
+    // the relative path (≥2 of them) and either the basename matches
+    // strongly or the fuzzy score is near the best — this rejects junk
+    // like `find hello` → `big_single_line.txt` (no `h` in the rel path).
+    let scored: Vec<(String, u16, usize)> = matches
         .into_iter()
         .filter_map(|m| {
-            let path = all_paths.get(m.index as usize)?;
+            let (path, rel) = entries.get(m.index as usize)?;
             let basename = std::path::Path::new(path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(path)
                 .to_lowercase();
-            let run = longest_in_order_run(&basename, &needle_lower);
-            if run >= min_run || (top_score > 0 && m.score >= score_floor) {
-                Some(path.clone())
+            let run_base = longest_in_order_run(&basename, &needle_lower);
+            let run_rel = longest_in_order_run(&rel.to_lowercase(), &needle_lower);
+            let min_rel_run = if needle_len <= 2 { needle_len } else { 2 };
+            if (run_rel >= min_rel_run && (run_base >= 2 || m.score >= score_floor))
+                || run_rel >= min_run
+            {
+                Some((path.clone(), m.score, run_base))
             } else {
                 None
             }
         })
-        .collect()
+        .collect();
+    // Rank basename matches above path-only matches. A subsequence count
+    // would reward long names (every letter of `mian` appears in order in
+    // `big_many_lines`), so rank by the fuzzy score against the basename
+    // alone — it favours contiguous/word-boundary matches like `main`.
+    let base_haystacks: Vec<String> = scored
+        .iter()
+        .map(|(p, _, _)| {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p)
+                .to_string()
+        })
+        .collect();
+    let base_refs: Vec<&str> = base_haystacks.iter().map(String::as_str).collect();
+    let base_matches = neo_frizbee::match_list_parallel(needle, &base_refs, &config, threads);
+    let mut base_scores = vec![0u16; scored.len()];
+    for m in base_matches {
+        if let Some(slot) = base_scores.get_mut(m.index as usize) {
+            *slot = m.score;
+        }
+    }
+    let mut ranked: Vec<(String, u16, u16)> = scored
+        .into_iter()
+        .enumerate()
+        .map(|(i, (p, score, _))| (p, base_scores[i], score))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    ranked.into_iter().map(|(p, _, _)| p).collect()
 }
 
 /// Compute the fuzzy-matched byte ranges of `needle` within `path`, for
@@ -260,7 +343,12 @@ fn longest_in_order_run(haystack: &str, needle: &str) -> usize {
     best
 }
 
-pub(crate) fn search_dir_matches(scopes: &[PathBuf], needle: &str) -> Vec<String> {
+pub(crate) fn search_dir_matches_opts(
+    scopes: &[PathBuf],
+    needle: &str,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<String> {
     let smart_case = needle.chars().any(|c| c.is_uppercase());
     let needle_norm = if smart_case {
         needle.to_string()
@@ -270,12 +358,14 @@ pub(crate) fn search_dir_matches(scopes: &[PathBuf], needle: &str) -> Vec<String
     let mut seen: HashSet<String> = HashSet::new();
     let mut all: Vec<String> = Vec::new();
     for scope in scopes {
-        for p in super::walk_dirs(scope) {
+        for p in super::walk_dirs_opts(scope, hidden, no_ignore) {
             let Some(s) = p.to_str() else { continue };
+            // Match against the scope-relative path, not the absolute one.
+            let rel = rel_str(scope, &p);
             let hit = if smart_case {
-                s.contains(needle_norm.as_str())
+                rel.contains(needle_norm.as_str())
             } else {
-                s.to_lowercase().contains(needle_norm.as_str())
+                rel.to_lowercase().contains(needle_norm.as_str())
             };
             if hit && seen.insert(s.to_string()) {
                 all.push(s.to_string());
@@ -286,24 +376,29 @@ pub(crate) fn search_dir_matches(scopes: &[PathBuf], needle: &str) -> Vec<String
     all
 }
 
-pub(crate) fn fuzzy_search_dir_matches(scopes: &[PathBuf], needle: &str) -> Vec<String> {
-    let mut all_paths: Vec<String> = Vec::new();
+pub(crate) fn fuzzy_search_dir_matches_opts(
+    scopes: &[PathBuf],
+    needle: &str,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<String> {
+    let mut entries: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for scope in scopes {
-        for p in super::walk_dirs(scope) {
+        for p in super::walk_dirs_opts(scope, hidden, no_ignore) {
             if let Some(s) = p.to_str() {
                 if seen.insert(s.to_string()) {
-                    all_paths.push(s.to_string());
+                    entries.push((s.to_string(), rel_str(scope, &p)));
                 }
             }
         }
     }
 
-    if all_paths.is_empty() {
+    if entries.is_empty() {
         return Vec::new();
     }
 
-    let haystacks: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+    let haystacks: Vec<&str> = entries.iter().map(|(_, rel)| rel.as_str()).collect();
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
@@ -323,23 +418,54 @@ pub(crate) fn fuzzy_search_dir_matches(scopes: &[PathBuf], needle: &str) -> Vec<
     let top_score = matches.iter().map(|m| m.score).max().unwrap_or(0);
     let score_floor = (top_score as f64 * 0.5) as u16;
 
-    matches
+    let scored: Vec<(String, u16, usize)> = matches
         .into_iter()
         .filter_map(|m| {
-            let path = all_paths.get(m.index as usize)?;
+            let (path, rel) = entries.get(m.index as usize)?;
             let basename = std::path::Path::new(path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(path)
                 .to_lowercase();
-            let run = longest_in_order_run(&basename, &needle_lower);
-            if run >= min_run || (top_score > 0 && m.score >= score_floor) {
-                Some(path.clone())
+            let run_base = longest_in_order_run(&basename, &needle_lower);
+            let run_rel = longest_in_order_run(&rel.to_lowercase(), &needle_lower);
+            let min_rel_run = if needle_len <= 2 { needle_len } else { 2 };
+            if (run_rel >= min_rel_run && (run_base >= 2 || m.score >= score_floor))
+                || run_rel >= min_run
+            {
+                Some((path.clone(), m.score, run_base))
             } else {
                 None
             }
         })
-        .collect()
+        .collect();
+    // Rank by the fuzzy score against the basename alone (see the file
+    // variant: a subsequence count rewards long names).
+    let base_haystacks: Vec<String> = scored
+        .iter()
+        .map(|(p, _, _)| {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p)
+                .to_string()
+        })
+        .collect();
+    let base_refs: Vec<&str> = base_haystacks.iter().map(String::as_str).collect();
+    let base_matches = neo_frizbee::match_list_parallel(needle, &base_refs, &config, threads);
+    let mut base_scores = vec![0u16; scored.len()];
+    for m in base_matches {
+        if let Some(slot) = base_scores.get_mut(m.index as usize) {
+            *slot = m.score;
+        }
+    }
+    let mut ranked: Vec<(String, u16, u16)> = scored
+        .into_iter()
+        .enumerate()
+        .map(|(i, (p, score, _))| (p, base_scores[i], score))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    ranked.into_iter().map(|(p, _, _)| p).collect()
 }
 
 pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
@@ -359,11 +485,32 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     let (all, fuzzy_fallback) = match args.mode {
         SearchMode::Files => {
             if args.fuzzy {
-                (fuzzy_search_matches(&resolved_scopes, &args.needle), true)
+                (
+                    fuzzy_search_matches_opts(
+                        &resolved_scopes,
+                        &args.needle,
+                        args.hidden,
+                        args.no_ignore,
+                    ),
+                    true,
+                )
             } else {
-                let exact = search_matches(&resolved_scopes, &args.needle);
+                let exact = search_matches_opts(
+                    &resolved_scopes,
+                    &args.needle,
+                    args.hidden,
+                    args.no_ignore,
+                );
                 if exact.is_empty() && !args.no_fuzzy {
-                    (fuzzy_search_matches(&resolved_scopes, &args.needle), true)
+                    (
+                        fuzzy_search_matches_opts(
+                            &resolved_scopes,
+                            &args.needle,
+                            args.hidden,
+                            args.no_ignore,
+                        ),
+                        true,
+                    )
                 } else {
                     (exact, false)
                 }
@@ -372,14 +519,29 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         SearchMode::Directories => {
             if args.fuzzy {
                 (
-                    fuzzy_search_dir_matches(&resolved_scopes, &args.needle),
+                    fuzzy_search_dir_matches_opts(
+                        &resolved_scopes,
+                        &args.needle,
+                        args.hidden,
+                        args.no_ignore,
+                    ),
                     true,
                 )
             } else {
-                let exact = search_dir_matches(&resolved_scopes, &args.needle);
+                let exact = search_dir_matches_opts(
+                    &resolved_scopes,
+                    &args.needle,
+                    args.hidden,
+                    args.no_ignore,
+                );
                 if exact.is_empty() && !args.no_fuzzy {
                     (
-                        fuzzy_search_dir_matches(&resolved_scopes, &args.needle),
+                        fuzzy_search_dir_matches_opts(
+                            &resolved_scopes,
+                            &args.needle,
+                            args.hidden,
+                            args.no_ignore,
+                        ),
                         true,
                     )
                 } else {
@@ -389,21 +551,51 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         }
         SearchMode::Mixed => {
             let mut files = if args.fuzzy {
-                fuzzy_search_matches(&resolved_scopes, &args.needle)
+                fuzzy_search_matches_opts(
+                    &resolved_scopes,
+                    &args.needle,
+                    args.hidden,
+                    args.no_ignore,
+                )
             } else {
-                let exact = search_matches(&resolved_scopes, &args.needle);
+                let exact = search_matches_opts(
+                    &resolved_scopes,
+                    &args.needle,
+                    args.hidden,
+                    args.no_ignore,
+                );
                 if exact.is_empty() && !args.no_fuzzy {
-                    fuzzy_search_matches(&resolved_scopes, &args.needle)
+                    fuzzy_search_matches_opts(
+                        &resolved_scopes,
+                        &args.needle,
+                        args.hidden,
+                        args.no_ignore,
+                    )
                 } else {
                     exact
                 }
             };
             let mut dirs = if args.fuzzy {
-                fuzzy_search_dir_matches(&resolved_scopes, &args.needle)
+                fuzzy_search_dir_matches_opts(
+                    &resolved_scopes,
+                    &args.needle,
+                    args.hidden,
+                    args.no_ignore,
+                )
             } else {
-                let exact = search_dir_matches(&resolved_scopes, &args.needle);
+                let exact = search_dir_matches_opts(
+                    &resolved_scopes,
+                    &args.needle,
+                    args.hidden,
+                    args.no_ignore,
+                );
                 if exact.is_empty() && !args.no_fuzzy {
-                    fuzzy_search_dir_matches(&resolved_scopes, &args.needle)
+                    fuzzy_search_dir_matches_opts(
+                        &resolved_scopes,
+                        &args.needle,
+                        args.hidden,
+                        args.no_ignore,
+                    )
                 } else {
                     exact
                 }
@@ -463,9 +655,10 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         return Ok(());
     }
 
+    let null_sep = args.null;
     super::emit(format, &payload, |p| {
         let mut out = String::new();
-        if p.fuzzy_fallback && !p.matches.is_empty() {
+        if p.fuzzy_fallback && !p.matches.is_empty() && !null_sep {
             out.push_str("# fuzzy fallback (no exact match)\n");
         }
         if p.total == 0 {
@@ -489,9 +682,9 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             } else {
                 out.push_str(&super::render::colorize(&mrel, &path_spec));
             }
-            out.push('\n');
+            out.push(if null_sep { '\0' } else { '\n' });
         }
-        if p.total > 0 {
+        if p.total > 0 && !null_sep {
             out.push_str(&footer(p.total, p.offset, p.matches.len(), p.has_more));
         }
         out
@@ -517,6 +710,9 @@ mod tests {
             scope: vec![],
             fuzzy: false,
             no_fuzzy: false,
+            hidden: false,
+            no_ignore: false,
+            null: false,
             mode: SearchMode::Files,
         };
         run(args, root, OutputFormat::Json).unwrap();
@@ -574,6 +770,71 @@ mod tests {
     }
 
     #[test]
+    fn exact_match_ignores_root_path_components() {
+        // F1: a needle matching a component of the absolute root path must
+        // not match every file under it.
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        std::fs::write(root.join("b.txt"), "y").unwrap();
+        let root_name = root.file_name().unwrap().to_str().unwrap().to_string();
+        let hits = search_matches(&[root.to_path_buf()], &root_name);
+        assert!(hits.is_empty(), "root component leaked: {hits:?}");
+        // Same via a nested scope: needle = scope dir name, file rel path
+        // does not contain it.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/c.txt"), "z").unwrap();
+        let hits = search_matches(&[root.join("sub")], "sub");
+        assert!(hits.is_empty(), "scope component leaked: {hits:?}");
+    }
+
+    #[test]
+    fn fuzzy_ranks_basename_match_first() {
+        // F2: `mian` must rank src/main.txt above big_many_lines.txt.
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.txt"), "x").unwrap();
+        std::fs::write(root.join("big_many_lines.txt"), "y").unwrap();
+        let hits = fuzzy_search_matches(&[root.to_path_buf()], "mian");
+        assert!(!hits.is_empty(), "fuzzy found nothing for mian");
+        assert!(
+            Path::new(&hits[0]).ends_with(Path::new("src").join("main.txt")),
+            "expected src/main.txt first, got: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn fuzzy_rejects_unrelated_needle() {
+        // F2: `hello` resembles no filename here — no junk fallback.
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::write(root.join("big_single_line.txt"), "x").unwrap();
+        std::fs::write(root.join("notes.txt"), "y").unwrap();
+        let hits = fuzzy_search_matches(&[root.to_path_buf()], "hello");
+        assert!(hits.is_empty(), "junk fuzzy fallback: {hits:?}");
+    }
+
+    #[test]
+    fn hidden_and_no_ignore_flags() {
+        // F4: hidden / gitignored files are opt-in, not invisible.
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::write(root.join(".hidden.txt"), "x").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "y").unwrap();
+        std::fs::write(root.join("visible.txt"), "z").unwrap();
+        let scopes = vec![root.to_path_buf()];
+        assert!(search_matches_opts(&scopes, "hidden", false, false).is_empty());
+        assert_eq!(search_matches_opts(&scopes, "hidden", true, false).len(), 1);
+        assert!(search_matches_opts(&scopes, "ignored", false, false).is_empty());
+        assert_eq!(
+            search_matches_opts(&scopes, "ignored", false, true).len(),
+            1
+        );
+    }
+
+    #[test]
     fn directory_mode_finds_dirs() {
         let td = tempfile::tempdir().unwrap();
         let root = td.path();
@@ -588,6 +849,9 @@ mod tests {
             scope: vec![],
             fuzzy: false,
             no_fuzzy: false,
+            hidden: false,
+            no_ignore: false,
+            null: false,
             mode: SearchMode::Directories,
         };
         run(args, root, OutputFormat::Json).unwrap();

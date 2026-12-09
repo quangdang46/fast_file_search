@@ -21,6 +21,18 @@ use parking_lot::Mutex;
 /// `max_files` returned an arbitrary subset chosen by parallel arrival order,
 /// which made `--offset` paging and `--format json` output nondeterministic.
 pub fn glob_files(root: &Path, pattern: &str, max_files: usize) -> Vec<String> {
+    glob_files_opts(root, pattern, max_files, false, false)
+}
+
+/// Same as [`glob_files`], but `hidden` includes hidden files/dirs and
+/// `no_ignore` disables `.gitignore`/`.ignore` handling (rg parity).
+pub fn glob_files_opts(
+    root: &Path,
+    pattern: &str,
+    max_files: usize,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<String> {
     if max_files == 0 {
         return Vec::new();
     }
@@ -106,8 +118,20 @@ pub fn glob_files(root: &Path, pattern: &str, max_files: usize) -> Vec<String> {
         }
     }
 
-    let walker = ignore::WalkBuilder::new(root)
-        .standard_filters(true)
+    let mut builder = ignore::WalkBuilder::new(root);
+    if !hidden && !no_ignore {
+        // Default path keeps the historical `standard_filters(true)`
+        // behaviour (including parent gitignores) exactly.
+        builder.standard_filters(true);
+    } else {
+        builder
+            .hidden(!hidden)
+            .git_ignore(!no_ignore)
+            .git_exclude(!no_ignore)
+            .git_global(!no_ignore)
+            .ignore(!no_ignore);
+    }
+    let walker = builder
         // Apply .gitignore even outside a git checkout (temp dirs, exported
         // trees) — `ffs find`/`grep` behave the same way.
         .require_git(false)

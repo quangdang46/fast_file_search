@@ -357,3 +357,65 @@ fn invert_match_respects_max_count() {
     let v = grep_json(tmp.path(), &["-v", "-m", "2", "foo"]);
     assert_eq!(v["hits"].as_array().unwrap().len(), 2);
 }
+
+/// Regression test for the single-line pathology (bench REPORT §11.1):
+/// a 51 MB single line with 1,641 matches took ~170 s because the
+/// default branch converted the whole line per match (O(matches × line))
+/// and every match re-scanned the line for its end. The fix builds the
+/// line text once per distinct line and resolves line numbers by binary
+/// search only. Elapsed is measured like `cli_cache_symbol.rs`; the 20 s
+/// bound is deliberately generous (fixed code runs in well under a second
+/// even on a debug build) — it only guards against the quadratic
+/// behaviour coming back.
+#[test]
+fn long_single_line_many_matches_is_fast_and_correct() {
+    const NEEDLE: &str = "ZEBRA_QUX_98765";
+    const MATCHES: usize = 320;
+    // One ~5 MB line: filler + needle repeated, no newlines at all.
+    let mut line = String::with_capacity(5 * 1024 * 1024);
+    for _ in 0..MATCHES {
+        line.push_str(&"x".repeat(16 * 1024));
+        line.push_str(NEEDLE);
+        line.push(' ');
+    }
+    line.push('\n');
+    assert!(line.len() > 5 * 1024 * 1024, "fixture is a multi-MB line");
+
+    let tmp = TempDir::new().unwrap();
+    write_file(tmp.path(), "single_line.txt", &line);
+
+    // Plain grep: one merged row carrying all 320 ranges, text is the
+    // whole line (minus the trailing newline).
+    let start = std::time::Instant::now();
+    let v = grep_json(tmp.path(), &["-F", NEEDLE]);
+    let plain_elapsed = start.elapsed();
+    let hits = v["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["line"], 1);
+    assert_eq!(hits[0]["text"].as_str().unwrap(), &line[..line.len() - 1]);
+    assert_eq!(
+        hits[0]["match_ranges"].as_array().unwrap().len(),
+        MATCHES,
+        "every match on the line must be reported"
+    );
+    assert!(
+        plain_elapsed.as_secs() < 20,
+        "plain grep on a 5 MB line took {plain_elapsed:?}"
+    );
+
+    // -o: one row per match, each showing only the needle (limit raised:
+    // the default --limit 200 would truncate the 320 rows).
+    let start = std::time::Instant::now();
+    let v = grep_json(tmp.path(), &["-F", "-o", "--limit", "1000000", NEEDLE]);
+    let only_elapsed = start.elapsed();
+    let hits = v["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), MATCHES);
+    for h in hits {
+        assert_eq!(h["text"], NEEDLE);
+        assert_eq!(h["line"], 1);
+    }
+    assert!(
+        only_elapsed.as_secs() < 20,
+        "-o grep on a 5 MB line took {only_elapsed:?}"
+    );
+}
