@@ -799,7 +799,7 @@ mod tests {
         let hits = fuzzy_search_matches(&[root.to_path_buf()], "mian");
         assert!(!hits.is_empty(), "fuzzy found nothing for mian");
         assert!(
-            hits[0].ends_with("src/main.txt"),
+            Path::new(&hits[0]).ends_with(Path::new("src").join("main.txt")),
             "expected src/main.txt first, got: {hits:?}"
         );
     }
