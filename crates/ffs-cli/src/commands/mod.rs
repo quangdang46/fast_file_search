@@ -104,8 +104,59 @@ pub(crate) fn walk_files(root: &Path) -> Vec<std::path::PathBuf> {
     out.into_inner().unwrap_or_default()
 }
 
-/// Walk all directories under `root` honoring `.gitignore`.
-pub(crate) fn walk_dirs(root: &Path) -> Vec<std::path::PathBuf> {
+/// Walk all files under `root`, honoring `.gitignore` unless `no_ignore`,
+/// and skipping hidden files/dirs unless `hidden`. Same filter expansion
+/// as `grep` (`--hidden`/`--no-ignore`); the default `walk_files` keeps
+/// `standard_filters(true)` unchanged for its existing callers.
+pub(crate) fn walk_files_opts(
+    root: &Path,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<std::path::PathBuf> {
+    use ignore::WalkState;
+    use std::sync::Mutex;
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(8);
+
+    let out: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::with_capacity(1024));
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(!hidden)
+        .git_ignore(!no_ignore)
+        .git_exclude(!no_ignore)
+        .git_global(!no_ignore)
+        .ignore(!no_ignore)
+        // Apply .gitignore even outside a git checkout (temp dirs,
+        // exported trees) — `glob_matcher` behaves the same way.
+        .require_git(false)
+        .follow_links(false)
+        .threads(threads)
+        .build_parallel();
+    walker.run(|| {
+        let out = &out;
+        Box::new(move |entry| {
+            if let Ok(e) = entry {
+                if e.file_type().is_some_and(|t| t.is_file()) {
+                    if let Ok(mut guard) = out.lock() {
+                        guard.push(e.into_path());
+                    }
+                }
+            }
+            WalkState::Continue
+        })
+    });
+    out.into_inner().unwrap_or_default()
+}
+
+/// Walk all directories under `root`, honoring `.gitignore` unless
+/// `no_ignore`, and skipping hidden dirs unless `hidden`.
+pub(crate) fn walk_dirs_opts(
+    root: &Path,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<std::path::PathBuf> {
     use ignore::WalkState;
     use std::sync::Mutex;
 
@@ -116,7 +167,12 @@ pub(crate) fn walk_dirs(root: &Path) -> Vec<std::path::PathBuf> {
 
     let out: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::with_capacity(256));
     let walker = ignore::WalkBuilder::new(root)
-        .standard_filters(true)
+        .hidden(!hidden)
+        .git_ignore(!no_ignore)
+        .git_exclude(!no_ignore)
+        .git_global(!no_ignore)
+        .ignore(!no_ignore)
+        .require_git(false)
         .follow_links(false)
         .threads(threads)
         .build_parallel();

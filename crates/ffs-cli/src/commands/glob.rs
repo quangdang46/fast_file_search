@@ -5,7 +5,7 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
-use crate::commands::pagination::footer;
+use crate::commands::pagination::footer_at_least;
 
 #[derive(Debug, Parser)]
 pub struct Args {
@@ -21,6 +21,19 @@ pub struct Args {
     /// total]` footer).
     #[arg(long, default_value_t = 0)]
     pub offset: usize,
+
+    /// Search hidden files and directories (like `rg --hidden`).
+    #[arg(long)]
+    pub hidden: bool,
+
+    /// Don't respect `.gitignore` / `.ignore` files (like `rg --no-ignore`).
+    #[arg(long)]
+    pub no_ignore: bool,
+
+    /// Print results separated by NUL bytes instead of newlines, and omit
+    /// the footer (for safe piping to `xargs -0` with newline filenames).
+    #[arg(short = '0', long)]
+    pub null: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,13 +50,22 @@ struct GlobResult {
     /// Number of matches found up to the `offset + limit` cutoff. Exact
     /// total when `truncated` is false; a lower bound otherwise.
     total_matches_at_least: usize,
+    /// NUL-separated output; not part of the JSON contract.
+    #[serde(skip)]
+    null: bool,
 }
 
 /// Delegate to the shared core glob function which handles Windows correctly
 /// (falling back to `globset::Glob` + `ignore::WalkBuilder` on unsupported
 /// platforms) and respects gitignore rules consistently.
-fn glob_files(_root: &Path, pattern: &str, limit: usize) -> Vec<String> {
-    ffs_search::glob_matcher::glob_files(_root, pattern, limit)
+fn glob_files_opts(
+    root: &Path,
+    pattern: &str,
+    limit: usize,
+    hidden: bool,
+    no_ignore: bool,
+) -> Vec<String> {
+    ffs_search::glob_matcher::glob_files_opts(root, pattern, limit, hidden, no_ignore)
 }
 
 pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
@@ -52,7 +74,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     // without asking the underlying scan for the whole (potentially huge)
     // result set.
     let take = offset.saturating_add(args.limit);
-    let mut matches = glob_files(root, &args.pattern, take);
+    let mut matches = glob_files_opts(root, &args.pattern, take, args.hidden, args.no_ignore);
     let total_matches_at_least = matches.len();
     let truncated = matches.len() >= take && take > 0;
     if offset > 0 {
@@ -68,6 +90,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         offset,
         truncated,
         total_matches_at_least,
+        null: args.null,
     };
     super::emit(format, &payload, render_text)
 }
@@ -82,11 +105,14 @@ fn render_text(p: &GlobResult) -> String {
     }
     for m in &p.matches {
         out.push_str(m);
-        out.push('\n');
+        out.push(if p.null { '\0' } else { '\n' });
+    }
+    if p.null {
+        return out;
     }
     let returned = p.matches.len();
     let has_more = p.truncated || p.offset + returned < p.total_matches_at_least;
-    out.push_str(&footer(
+    out.push_str(&footer_at_least(
         p.total_matches_at_least,
         p.offset,
         returned,
@@ -106,6 +132,7 @@ mod tests {
             offset,
             truncated,
             total_matches_at_least: total,
+            null: false,
         }
     }
 
@@ -126,7 +153,7 @@ mod tests {
     fn partial_page_renders_footer() {
         let out = render_text(&payload(vec!["a.rs".into(), "b.rs".into()], 0, 5, true));
         assert!(out.contains("a.rs"));
-        assert!(out.contains("[1-2 of 5]"), "got: {out:?}");
+        assert!(out.contains("[1-2 of 5+]"), "got: {out:?}");
         assert!(out.contains("--offset 2"));
     }
 }

@@ -8,7 +8,7 @@ use memchr::memmem;
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
-use crate::commands::pagination::footer;
+use crate::commands::pagination::footer_at_least;
 
 /// Bytes examined by the leading binary probe.
 /// Binary-detection probe window.
@@ -53,15 +53,19 @@ fn read_for_search(path: &Path, search_text: bool) -> std::io::Result<Option<Vec
     }
     buf.truncate(filled);
 
-    if !search_text && buf.contains(&0u8) {
+    if buf.contains(&0u8) {
         // NUL bytes usually mean binary — but UTF-16 text is NUL-heavy by
         // construction. Probe-decode cheaply; only slurp the rest when the
-        // leading bytes really look like UTF-16.
-        if ffs_search::bom::decode_utf16(&buf).is_none() {
+        // leading bytes really look like UTF-16. `-a` is a superset of the
+        // default: it must not make a UTF-16 file unfindable, so the
+        // transcode attempt runs whether or not `search_text` is set.
+        if ffs_search::bom::decode_utf16(&buf).is_some() {
+            file.read_to_end(&mut buf)?;
+            return Ok(ffs_search::bom::decode_utf16(&buf).map(String::into_bytes));
+        }
+        if !search_text {
             return Ok(None);
         }
-        file.read_to_end(&mut buf)?;
-        return Ok(ffs_search::bom::decode_utf16(&buf).map(String::into_bytes));
     }
     if filled < BINARY_PROBE_LEN {
         return Ok(Some(buf)); // probe already consumed the whole file
@@ -104,13 +108,15 @@ fn read_prefix(path: &Path, search_text: bool) -> std::io::Result<Option<(Vec<u8
     }
     buf.truncate(filled);
 
-    if !search_text && buf.contains(&0u8) {
+    if buf.contains(&0u8) {
         // UTF-16 text trips the NUL check — hand off to the full read path,
-        // which transcodes before matching.
+        // which transcodes before matching (also under `-a`, see above).
         if ffs_search::bom::decode_utf16(&buf).is_some() {
             return read_for_search(path, search_text).map(|opt| opt.map(|c| (c, true)));
         }
-        return Ok(None);
+        if !search_text {
+            return Ok(None);
+        }
     }
 
     // Exact EOF check: only a 0-byte read proves the probe saw everything.
@@ -222,18 +228,23 @@ fn stream_match_literal(
             first_chunk = false;
             // Same `BINARY_PROBE_LEN` window as `read_for_search` — a NUL
             // past it does not make the file binary (rg contract).
-            if !search_text && buf[..filled.min(BINARY_PROBE_LEN)].contains(&0u8) {
+            if buf[..filled.min(BINARY_PROBE_LEN)].contains(&0u8) {
                 // UTF-16 text trips the NUL check: slurp the rest and search
-                // the transcoded UTF-8 instead of skipping the file.
-                ffs_search::bom::decode_utf16(&buf[..filled])?;
-                let mut rest = Vec::new();
-                if reader.read_to_end(&mut rest).is_err() {
+                // the transcoded UTF-8 instead of skipping the file. This
+                // runs under `-a` too — `-a` must not lose UTF-16 files.
+                if ffs_search::bom::decode_utf16(&buf[..filled]).is_some() {
+                    let mut rest = Vec::new();
+                    if reader.read_to_end(&mut rest).is_err() {
+                        return None;
+                    }
+                    let mut full = buf[..filled].to_vec();
+                    full.extend_from_slice(&rest);
+                    let text = ffs_search::bom::decode_utf16(&full)?;
+                    return Some(find_in_chunk(text.as_bytes(), needle, case_insensitive));
+                }
+                if !search_text {
                     return None;
                 }
-                let mut full = buf[..filled].to_vec();
-                full.extend_from_slice(&rest);
-                let text = ffs_search::bom::decode_utf16(&full)?;
-                return Some(find_in_chunk(text.as_bytes(), needle, case_insensitive));
             }
         }
 
@@ -276,7 +287,11 @@ EXAMPLES:
   ffs grep -w error                        # whole-word match only
   ffs grep -l fixme                        # files-with-matches mode (one path per line)
   ffs grep -C 2 handleSubmit                # 2 lines of context before/after each match
-  ffs grep TODO --offset 200                # page past the first 200 matches")]
+  ffs grep TODO --offset 200                # page past the first 200 matches
+EXIT CODES:
+  0  success — including no matches (use --exit-no-match for rg parity)
+  1  runtime error (bad regex with -r, empty needle, bad --root, …)
+  2  usage error (clap)")]
 pub struct Args {
     /// Pattern. Auto-detected as a regular expression when it contains any
     /// regex metacharacter (`.`, `*`, `+`, `?`, `^`, `$`, `[`, `(`, `|`, `\`).
@@ -392,6 +407,23 @@ pub struct Args {
     /// are also given.
     #[arg(short = 'C', long = "context", default_value_t = 0)]
     pub context: usize,
+
+    /// Exit with status 1 when no matches are found (like `rg`). Default:
+    /// exit 0 on no-match, 1 on runtime errors, 2 on usage errors.
+    #[arg(long = "exit-no-match")]
+    pub exit_no_match: bool,
+
+    /// Print file paths separated by NUL bytes instead of newlines
+    /// (like `rg --null` / `-0`). Applies to `-l` and
+    /// `--files-without-match` path output.
+    #[arg(short = '0', long)]
+    pub null: bool,
+
+    /// Truncate over-long matched lines to this many columns in text
+    /// output, appending `…` (like `rg --max-columns`). JSON output is
+    /// never truncated.
+    #[arg(long = "max-columns")]
+    pub max_columns: Option<usize>,
 }
 
 impl Args {
@@ -413,6 +445,39 @@ impl Args {
 /// One emitted display row before it's wrapped into a `GrepHit`:
 /// `(line number, display text, match ranges within that text)`.
 type LineHit = (u32, String, Vec<(u32, u32)>);
+
+/// Truncate a display line to `max` columns (chars) for `--max-columns`,
+/// appending `…`. Match ranges past the cut are dropped, ranges straddling
+/// it are clamped. Returns the input unchanged when `max` is `None`/0 or
+/// the line already fits. Text-only: JSON output never goes through here.
+/// Flush stdout (LineWriter may hold NUL-terminated output) then exit 1
+/// for `--exit-no-match`. `process::exit` skips normal stdout flushing.
+fn exit_no_match_code() -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(1);
+}
+
+fn truncate_display(
+    text: &str,
+    ranges: &[(u32, u32)],
+    max: Option<usize>,
+) -> (String, Vec<(u32, u32)>) {
+    let Some(max) = max.filter(|&m| m > 0) else {
+        return (text.to_string(), ranges.to_vec());
+    };
+    if text.chars().count() <= max {
+        return (text.to_string(), ranges.to_vec());
+    }
+    let cut: String = text.chars().take(max).collect();
+    let cut_len = cut.len() as u32;
+    let kept: Vec<(u32, u32)> = ranges
+        .iter()
+        .filter(|(s, _)| *s < cut_len)
+        .map(|(s, e)| (*s, (*e).min(cut_len)))
+        .collect();
+    (format!("{cut}…"), kept)
+}
 
 #[derive(Debug, Serialize)]
 struct GrepHit {
@@ -575,6 +640,15 @@ impl Matcher {
         } else if args.regex {
             true
         } else {
+            // Auto-detect: a pattern with regex metacharacters that fails
+            // to compile is treated as literal, but that must not be
+            // silent — warn so a typo'd regex is not mistaken for no-match.
+            if looks_like_regex(&args.needle) && regex::Regex::new(&args.needle).is_err() {
+                eprintln!(
+                    "warning: pattern {:?} looks like a regex but does not compile; searching literally (use -F to silence, -r to error)",
+                    args.needle
+                );
+            }
             looks_like_regex(&args.needle) && regex::Regex::new(&args.needle).is_ok()
         };
 
@@ -905,6 +979,9 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     // a `[N-M of N]` footer or `[no matches]` line would be fed to xargs as
     // a bogus filename.
     let path_only_mode = files_with_matches || files_without_match;
+    let null_sep = args.null;
+    let max_columns = args.max_columns;
+    let exit_no_match = args.exit_no_match;
     let compact = args.compact;
     let globs = build_glob_filter(&args.globs)?;
     // --compact renders paths relative to the search root (rg-style, token
@@ -1323,7 +1400,8 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     // When --group is set, emit symbol-grouped output instead
     if args.group {
         let grouped = build_grouped_result(&args.needle, &hits, mode);
-        return super::emit(format, &grouped, |p| {
+        let no_match = grouped.files.is_empty();
+        let result = super::emit(format, &grouped, |p| {
             let mut out = String::new();
             if p.files.is_empty() {
                 out.push_str(&format!("[no matches across {} files]\n", total_files));
@@ -1347,6 +1425,10 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             }
             out
         });
+        if exit_no_match && no_match {
+            exit_no_match_code();
+        }
+        return result;
     }
 
     let returned = hits.len();
@@ -1366,19 +1448,20 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             total_matches_at_least,
             schema: "v1",
         };
-        return super::emit(format, &payload, |p| {
+        let result = super::emit(format, &payload, |p| {
             let mut out = String::new();
             for h in &p.hits {
                 if h.line == 0 {
                     // -l path-only row (relativized by `rel_of` when compact).
                     out.push_str(&h.path);
-                    out.push('\n');
+                    out.push(if null_sep { '\0' } else { '\n' });
                 } else {
+                    let (text, _) = truncate_display(&h.text, &h.match_ranges, max_columns);
                     out.push_str(&h.path);
                     out.push(':');
                     out.push_str(&h.line.to_string());
                     out.push_str(": ");
-                    out.push_str(&h.text);
+                    out.push_str(&text);
                     out.push('\n');
                 }
             }
@@ -1395,11 +1478,16 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                 } else {
                     // Page past the collected matches (--offset / --limit 0
                     // with offset): matches exist, this page is just empty.
-                    out.push_str(&footer(p.total_matches_at_least, p.offset, 0, true));
+                    out.push_str(&footer_at_least(
+                        p.total_matches_at_least,
+                        p.offset,
+                        0,
+                        true,
+                    ));
                 }
             } else {
                 let has_more = p.truncated || p.offset + returned < p.total_matches_at_least;
-                out.push_str(&footer(
+                out.push_str(&footer_at_least(
                     p.total_matches_at_least,
                     p.offset,
                     returned,
@@ -1408,6 +1496,10 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             }
             out
         });
+        if exit_no_match && payload.total_matches_at_least == 0 {
+            exit_no_match_code();
+        }
+        return result;
     }
 
     let payload = GrepResult {
@@ -1420,31 +1512,34 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         total_matches_at_least,
         schema: "v1",
     };
-    super::emit(format, &payload, |p| {
+    let result = super::emit(format, &payload, |p| {
         let mut out = String::new();
         let path_spec = super::render::path_spec();
         let line_spec = super::render::line_spec();
         for h in &p.hits {
             if h.line == 0 {
                 out.push_str(&super::render::colorize(&h.path, &path_spec));
-                out.push('\n');
+                out.push(if null_sep { '\0' } else { '\n' });
             } else {
                 for c in &h.context_before {
+                    let (c, _) = truncate_display(c, &[], max_columns);
                     out.push_str(&super::render::colorize(&h.path, &path_spec));
                     out.push('-');
-                    out.push_str(c);
+                    out.push_str(&c);
                     out.push('\n');
                 }
+                let (text, ranges) = truncate_display(&h.text, &h.match_ranges, max_columns);
                 out.push_str(&super::render::colorize(&h.path, &path_spec));
                 out.push(':');
                 out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
                 out.push_str(": ");
-                out.push_str(&super::render::colorize_matches(&h.text, &h.match_ranges));
+                out.push_str(&super::render::colorize_matches(&text, &ranges));
                 out.push('\n');
                 for c in &h.context_after {
+                    let (c, _) = truncate_display(c, &[], max_columns);
                     out.push_str(&super::render::colorize(&h.path, &path_spec));
                     out.push('-');
-                    out.push_str(c);
+                    out.push_str(&c);
                     out.push('\n');
                 }
                 if !h.context_before.is_empty() || !h.context_after.is_empty() {
@@ -1463,11 +1558,16 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                     p.total_files_searched
                 ));
             } else {
-                out.push_str(&footer(p.total_matches_at_least, p.offset, 0, true));
+                out.push_str(&footer_at_least(
+                    p.total_matches_at_least,
+                    p.offset,
+                    0,
+                    true,
+                ));
             }
         } else {
             let has_more = p.truncated || p.offset + returned < p.total_matches_at_least;
-            out.push_str(&footer(
+            out.push_str(&footer_at_least(
                 p.total_matches_at_least,
                 p.offset,
                 returned,
@@ -1475,7 +1575,11 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             ));
         }
         out
-    })
+    });
+    if exit_no_match && payload.total_matches_at_least == 0 {
+        exit_no_match_code();
+    }
+    result
 }
 
 /* ─── Grouped output (--group flag) ─── */
@@ -1913,6 +2017,18 @@ mod tests {
     }
 
     // ── stream_match_literal ────────────────────────────────────────────
+
+    #[test]
+    fn truncate_display_caps_columns_and_clamps_ranges() {
+        let (t, r) = truncate_display("abcdefghij", &[(2, 5), (8, 10)], Some(4));
+        assert_eq!(t, "abcd…");
+        assert_eq!(r, vec![(2, 4)]);
+        let (t, r) = truncate_display("short", &[(0, 5)], Some(20));
+        assert_eq!(t, "short");
+        assert_eq!(r, vec![(0, 5)]);
+        let (t, _) = truncate_display("abcdefghij", &[], None);
+        assert_eq!(t, "abcdefghij");
+    }
 
     #[test]
     fn stream_match_basic() {
