@@ -37,6 +37,11 @@ fn rows(out: &str) -> Vec<&str> {
     out.lines().filter(|l| !l.starts_with('[')).collect()
 }
 
+/// Normalize path separators so Windows (`\`) and Unix (`/`) agree.
+fn slash(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
 fn grep_json(root: &Path, args: &[&str]) -> Value {
     let mut cmd = Command::new(binary());
     cmd.args(["--root", root.to_str().unwrap(), "--format", "json", "grep"]);
@@ -67,7 +72,7 @@ fn fixture() -> TempDir {
 }
 
 fn abs(root: &Path, rel: &str) -> String {
-    root.join(rel).to_string_lossy().into_owned()
+    slash(&root.join(rel).to_string_lossy())
 }
 
 // ── --count ─────────────────────────────────────────────────────────────
@@ -77,7 +82,7 @@ fn count_per_file_lines() {
     let tmp = fixture();
     let (ok, out, _) = run_grep(tmp.path(), &["--compact", "--count", "TODO"]);
     assert!(ok, "stdout: {out}");
-    let got: Vec<&str> = rows(&out).into_iter().collect();
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
     assert_eq!(
         got,
         vec![
@@ -93,7 +98,7 @@ fn count_only_matching_counts_matches() {
     let tmp = fixture();
     let (ok, out, _) = run_grep(tmp.path(), &["--compact", "--count", "-o", "TODO"]);
     assert!(ok, "stdout: {out}");
-    let got: Vec<&str> = rows(&out).into_iter().collect();
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
     assert_eq!(
         got,
         vec![
@@ -161,7 +166,15 @@ fn count_files_with_matches_wins() {
     let (ok, out, _) = run_grep(tmp.path(), &["--compact", "--count", "-l", "TODO"]);
     assert!(ok, "stdout: {out}");
     // Bare paths, no `:count` suffixes.
-    assert_eq!(rows(&out), vec!["a.txt", "c.txt", "sub/b.txt"]);
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
+    assert_eq!(
+        got,
+        vec![
+            "a.txt".to_string(),
+            "c.txt".to_string(),
+            "sub/b.txt".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -364,8 +377,9 @@ fn files_lists_searchable_files_sorted() {
     let tmp = fixture();
     let (ok, out, _) = run_grep(tmp.path(), &["--files"]);
     assert!(ok, "stdout: {out}");
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
     assert_eq!(
-        rows(&out),
+        got,
         vec![
             abs(tmp.path(), "a.txt"),
             abs(tmp.path(), "c.txt"),
@@ -379,7 +393,15 @@ fn files_compact_is_relative() {
     let tmp = fixture();
     let (ok, out, _) = run_grep(tmp.path(), &["--files", "--compact"]);
     assert!(ok, "stdout: {out}");
-    assert_eq!(rows(&out), vec!["a.txt", "c.txt", "sub/b.txt"]);
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
+    assert_eq!(
+        got,
+        vec![
+            "a.txt".to_string(),
+            "c.txt".to_string(),
+            "sub/b.txt".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -461,7 +483,7 @@ fn ndjson_streams_match_objects_then_summary() {
 fn ndjson_row_set_matches_json_hits() {
     let tmp = fixture();
     let (_, out, _) = run_grep(tmp.path(), &["--ndjson", "TODO"]);
-    let mut nd: Vec<String> = out
+    let mut ndjson_rows: Vec<String> = out
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|v| v["type"] == "match")
@@ -474,9 +496,9 @@ fn ndjson_row_set_matches_json_hits() {
         .iter()
         .map(|h| format!("{}:{}", h["path"], h["line"]))
         .collect();
-    nd.sort();
+    ndjson_rows.sort();
     js.sort();
-    assert_eq!(nd, js);
+    assert_eq!(ndjson_rows, js);
 }
 
 #[test]
