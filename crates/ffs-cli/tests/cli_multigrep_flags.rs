@@ -326,14 +326,14 @@ fn column_compact_rows_are_byte_columns() {
     let tmp = fixture();
     let (ok, out, _) = run_mg(tmp.path(), &["--compact", "--column", "TODO", "FIXME"]);
     assert!(ok, "stdout: {out}");
-    let got = rows(&out);
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
     // `café` is 5 bytes + 1 space, so TODO is at byte column 7.
-    assert!(got.contains(&"a.txt:3:7: café TODO here"));
-    assert!(got.contains(&"a.txt:4:1: TODO first"));
-    assert!(got.contains(&"a.txt:5:8: second TODO"));
-    assert!(got.contains(&"sub/b.txt:1:3: x TODO y"));
-    assert!(got.contains(&"sub/b.txt:3:1: FIXME here"));
-    assert!(got.contains(&"c.txt:1:1: TODO TODO TODO"));
+    assert!(got.contains(&"a.txt:3:7: café TODO here".to_string()));
+    assert!(got.contains(&"a.txt:4:1: TODO first".to_string()));
+    assert!(got.contains(&"a.txt:5:8: second TODO".to_string()));
+    assert!(got.contains(&"sub/b.txt:1:3: x TODO y".to_string()));
+    assert!(got.contains(&"sub/b.txt:3:1: FIXME here".to_string()));
+    assert!(got.contains(&"c.txt:1:1: TODO TODO TODO".to_string()));
 }
 
 #[test]
@@ -358,14 +358,14 @@ fn byte_offset_compact_rows_are_line_starts() {
     let tmp = fixture();
     let (ok, out, _) = run_mg(tmp.path(), &["--compact", "-b", "TODO", "FIXME"]);
     assert!(ok, "stdout: {out}");
-    let got = rows(&out);
+    let got: Vec<String> = rows(&out).iter().map(|r| slash(r)).collect();
     // Line 3 starts at byte 24 (12 + 12), line 4 at 40, line 5 at 51.
-    assert!(got.contains(&"a.txt:3:24: café TODO here"));
-    assert!(got.contains(&"a.txt:4:40: TODO first"));
-    assert!(got.contains(&"a.txt:5:51: second TODO"));
-    assert!(got.contains(&"sub/b.txt:1:0: x TODO y"));
-    assert!(got.contains(&"sub/b.txt:2:9: TODO"));
-    assert!(got.contains(&"c.txt:3:20: TODO"));
+    assert!(got.contains(&"a.txt:3:24: café TODO here".to_string()));
+    assert!(got.contains(&"a.txt:4:40: TODO first".to_string()));
+    assert!(got.contains(&"a.txt:5:51: second TODO".to_string()));
+    assert!(got.contains(&"sub/b.txt:1:0: x TODO y".to_string()));
+    assert!(got.contains(&"sub/b.txt:2:9: TODO".to_string()));
+    assert!(got.contains(&"c.txt:3:20: TODO".to_string()));
 }
 
 #[test]
