@@ -312,11 +312,23 @@ fn go_markers(b: &[u8]) -> bool {
             }
             let type_end = skip_ident(b, j);
             if type_end > j {
-                // Exported type (`var cfg Config`): second ident uppercase.
+                // Exported type (`var cfg Config`): second ident
+                // uppercase. A bare word after the type (`var cfg
+                // Config TODO`) is word salad, not a declaration, so
+                // require a terminator (`=`, `{`, `[`, `;`, `)`,
+                // comment, newline, EOF) after it. `var x Pkg.Type`
+                // still passes via the `.` check below.
                 if b[j].is_ascii_uppercase() {
-                    return true;
-                }
-                if GO_BUILTINS.contains(&&b[j..type_end]) {
+                    let k = skip_ws(b, type_end);
+                    if k >= b.len()
+                        || matches!(
+                            b[k],
+                            b'=' | b'{' | b'[' | b';' | b')' | b'/' | b'\n' | b'\r'
+                        )
+                    {
+                        return true;
+                    }
+                } else if GO_BUILTINS.contains(&&b[j..type_end]) {
                     // Composite types need their opener: `struct`/`interface`
                     // take `{`, `map` takes `[`, `func` takes `(`. Without
                     // it the declaration is invalid, so salad like
@@ -491,12 +503,31 @@ mod tests {
             "var x = 1",
             "const x = 1",
             "var ( a int\n b string )",
+            // Uppercase type needs a terminator after it.
+            "var cfg Config\nvar other int",
+            "var cfg Config = load()",
+            "var cfg Config // comment",
+            "var cfg Config{ A: 1 }",
+            "var x Pkg.Type",
+            "const c HTTPServer = srv",
         ] {
             assert!(may_contain_definitions(Lang::Go, src), "{src}");
         }
         assert!(!may_contain_definitions(Lang::Go, SALAD));
         // Bare composite type with no opener is not a valid declaration.
         for src in ["var x struct", "var x interface", "var x map", "var x func"] {
+            assert!(!may_contain_definitions(Lang::Go, src), "{src}");
+        }
+        // Uppercase word after the type is word salad, not a declaration.
+        // (A bare `const channel TODO` at EOF still passes: the EOF
+        // terminator cannot tell it from `var cfg Config`. Tolerable:
+        // the corpus leak is mid-line `var|const <name> <UPPER> <word>`.)
+        for src in [
+            "var cfg Config TODO",
+            "const channel TODO router",
+            "const parser TODO router",
+            "request variable zeta const channel TODO router",
+        ] {
             assert!(!may_contain_definitions(Lang::Go, src), "{src}");
         }
     }

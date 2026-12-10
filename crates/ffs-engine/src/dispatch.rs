@@ -129,6 +129,17 @@ impl Engine {
         report
     }
 
+    /// Skip the eager per-file `bloom.install` in `index()`. Only for
+    /// one-shot cache builds (`ffs index`): the process writes the symbol
+    /// and bigram caches and exits, so the in-memory bloom cache is never
+    /// read — queries rebuild it lazily. All other callers keep the
+    /// pre-populated cache for in-process symbol queries.
+    #[must_use]
+    pub fn with_skip_bloom_install(mut self, skip: bool) -> Self {
+        self.scanner.set_skip_bloom_install(skip);
+        self
+    }
+
     /// Classify and dispatch a free-form query to the best-matching backend.
     pub fn dispatch(&self, raw: &str, cwd: &Path) -> DispatchResult {
         let classified = classify_query(raw, cwd);
