@@ -62,11 +62,16 @@ impl ScanProgress {
 
 /// The unified scanner — single owner of `BloomFilterCache`, `SymbolIndex`, and
 /// `OutlineCache`. Use `scan(root)` to populate all three.
+///
+/// `skip_bloom_install` is set only by the one-shot `ffs index` command:
+/// it writes the symbol + bigram caches to disk and exits, so the
+/// in-memory bloom cache is never read — queries rebuild it lazily.
 pub struct UnifiedScanner {
     pub bloom: Arc<BloomFilterCache>,
     pub symbols: Arc<SymbolIndex>,
     pub outlines: Arc<OutlineCache>,
     pub progress: Arc<ScanProgress>,
+    skip_bloom_install: bool,
 }
 
 impl Default for UnifiedScanner {
@@ -84,7 +89,14 @@ impl UnifiedScanner {
             symbols: Arc::new(SymbolIndex::new()),
             outlines: Arc::new(OutlineCache::new()),
             progress: Arc::new(ScanProgress::default()),
+            skip_bloom_install: false,
         }
+    }
+
+    /// Skip the eager `bloom.install` per file in `scan()`. Only for
+    /// one-shot cache builds that exit without querying the bloom cache.
+    pub(crate) fn set_skip_bloom_install(&mut self, skip: bool) {
+        self.skip_bloom_install = skip;
     }
 
     /// Construct a scanner that reuses an externally-owned symbol index. The
@@ -98,6 +110,7 @@ impl UnifiedScanner {
             symbols,
             outlines: Arc::new(OutlineCache::new()),
             progress: Arc::new(ScanProgress::default()),
+            skip_bloom_install: false,
         }
     }
 
@@ -108,12 +121,19 @@ impl UnifiedScanner {
         let bloom = Arc::clone(&self.bloom);
         let symbols = Arc::clone(&self.symbols);
         let progress = Arc::clone(&self.progress);
+        let skip_bloom = self.skip_bloom_install;
 
         let counters: Vec<SkipCounts> = entries
             .par_iter()
             .map(|path| {
                 progress.files_visited.fetch_add(1, Ordering::Relaxed);
-                index_one(path, bloom.as_ref(), symbols.as_ref(), progress.as_ref())
+                index_one(
+                    path,
+                    bloom.as_ref(),
+                    symbols.as_ref(),
+                    progress.as_ref(),
+                    skip_bloom,
+                )
             })
             .collect();
 
@@ -194,6 +214,7 @@ fn index_one(
     bloom: &BloomFilterCache,
     symbols: &SymbolIndex,
     progress: &ScanProgress,
+    skip_bloom: bool,
 ) -> SkipCounts {
     macro_rules! skip {
         ($kind:expr) => {{
@@ -242,7 +263,9 @@ fn index_one(
         }
     };
 
-    bloom.install(path, mtime, &text);
+    if !skip_bloom {
+        bloom.install(path, mtime, &text);
+    }
 
     if matches!(detect_file_type(path), FileType::Code(_)) {
         symbols.index_file(path, mtime, &text);
@@ -281,5 +304,17 @@ mod tests {
         scanner.scan(dir.path());
         assert_eq!(scanner.symbols.lookup_exact("helper").len(), 1);
         assert_eq!(scanner.symbols.lookup_exact("main").len(), 1);
+    }
+
+    #[test]
+    fn scanner_skip_bloom_install_still_indexes_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\nfn helper() {}").unwrap();
+
+        let mut scanner = UnifiedScanner::new();
+        scanner.set_skip_bloom_install(true);
+        scanner.scan(dir.path());
+        assert_eq!(scanner.symbols.lookup_exact("helper").len(), 1);
+        assert!(scanner.bloom.is_empty());
     }
 }

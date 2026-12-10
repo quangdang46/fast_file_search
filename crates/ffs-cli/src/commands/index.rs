@@ -47,7 +47,10 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         let _ = std::fs::remove_file(cache.meta_path());
     }
 
-    let engine = Engine::default();
+    // One-shot cache build: skip the eager bloom pre-population — this
+    // process exits after writing the caches, and queries rebuild the
+    // bloom filter lazily on demand.
+    let engine = Engine::default().with_skip_bloom_install(true);
     let report = engine.index(root);
     // A failed cache write is a failure of the command, not a warning:
     // exit non-zero so scripts don't mistake a lost index for success.
