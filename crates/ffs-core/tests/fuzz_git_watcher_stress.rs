@@ -552,11 +552,13 @@ fn converge_git_status(
     let deadline = Instant::now() + CONVERGE_TIMEOUT;
     let mut last_mismatches: Vec<Mismatch>;
     let mut last_probe_err: Option<String> = None;
+    let mut last_dups: Vec<String>;
 
     loop {
         let truth = read_truth_status(base);
         let picker_view = read_picker_status(shared_picker);
         last_mismatches = diff_statuses(&truth, &picker_view);
+        last_dups = find_duplicate_picker_paths(shared_picker);
 
         // Real-query probe: one random live file per round via fuzzy + grep.
         // We only consider the probe authoritative once the main git-status
@@ -568,15 +570,25 @@ fn converge_git_status(
             None
         };
 
-        match (last_mismatches.is_empty(), probe) {
-            (true, None) | (true, Some(Ok(()))) => return Ok(()),
-            (true, Some(Err(msg))) => last_probe_err = Some(msg),
+        match (last_mismatches.is_empty(), last_dups.is_empty(), probe) {
+            (true, true, None) | (true, true, Some(Ok(()))) => return Ok(()),
+            (true, true, Some(Err(msg))) => last_probe_err = Some(msg),
             _ => {}
         }
 
         if Instant::now() >= deadline {
             let mut report = if !last_mismatches.is_empty() {
                 format_mismatches(&last_mismatches, shared_picker)
+            } else if !last_dups.is_empty() {
+                format!(
+                    "picker enumeration contains {} duplicate path(s) — \
+                     same relative path indexed twice (base + overflow?):\n{}\n",
+                    last_dups.len(),
+                    last_dups
+                        .iter()
+                        .map(|p| format!("  • {p}\n"))
+                        .collect::<String>()
+                )
             } else {
                 String::from("git_status enumeration converged, but real-query probe failed:\n")
             };
@@ -753,6 +765,44 @@ fn read_picker_status(shared: &SharedFilePicker) -> BTreeMap<String, Option<Stat
         out.insert(normalize(f.relative_path(picker)), f.git_status);
     }
     out
+}
+
+/// Detect relative paths that appear more than once in the picker's
+/// user-facing enumeration. The index is supposed to hold at most one
+/// `FileItem` per worktree path; a base+overflow duplicate shows up here
+/// as the same normalized path twice (and is the prime suspect for the
+/// `enum` vs `probe` git_status splits seen in CI).
+fn find_duplicate_picker_paths(shared: &SharedFilePicker) -> Vec<String> {
+    let guard = match shared.read() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    let Some(picker) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let parser = QueryParser::default();
+    let parsed = parser.parse("");
+    let result = picker.fuzzy_search(
+        &parsed,
+        None,
+        FuzzySearchOptions {
+            max_threads: 1,
+            pagination: PaginationArgs {
+                offset: 0,
+                limit: 100_000,
+            },
+            ..Default::default()
+        },
+    );
+
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for f in &result.items {
+        *seen.entry(normalize(f.relative_path(picker))).or_default() += 1;
+    }
+    seen.into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(path, count)| format!("{path} (x{count})"))
+        .collect()
 }
 
 fn normalize(s: String) -> String {

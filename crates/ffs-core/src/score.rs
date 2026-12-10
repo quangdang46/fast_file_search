@@ -283,15 +283,23 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
     }
 
     let parsed_query = context.query;
+    // Tombstoned dirs can linger in the table while files under them are
+    // still tombstoned (their slots must stay stable for the bigram index);
+    // they are not searchable.
     let working_dirs: Vec<&DirItem> = if parsed_query.constraints.is_empty() {
-        dirs.iter().collect()
+        dirs.iter().filter(|d| !d.is_deleted()).collect()
     } else {
         match apply_constraints(dirs, &parsed_query.constraints, arena, arena) {
-            Some(filtered) if !filtered.is_empty() => filtered,
+            Some(filtered) if !filtered.is_empty() => {
+                filtered.into_iter().filter(|d| !d.is_deleted()).collect()
+            }
             Some(_) => return (vec![], vec![], 0),
-            None => dirs.iter().collect(),
+            None => dirs.iter().filter(|d| !d.is_deleted()).collect(),
         }
     };
+    if working_dirs.is_empty() {
+        return (vec![], vec![], 0);
+    }
 
     let fuzzy_parts: &[&str] = match &parsed_query.fuzzy_query {
         FuzzyQuery::Text(t) if t.len() >= 2 => std::slice::from_ref(t),

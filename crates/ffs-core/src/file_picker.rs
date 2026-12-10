@@ -344,38 +344,26 @@ impl FileSync {
     /// Removes dirs that are deleted or no longer contain any live file.
     /// Called after retain passes; keeps the dir table dense and correct.
     fn prune_empty_dirs(&mut self) {
-        let base_arena = self.arena_base_ptr();
-        let overflow_arena = self.overflow_arena_ptr();
+        // Base files are found by binary search on (parent_dir_index,
+        // filename) and keep stable slots for the bigram index, so a dir
+        // referenced by ANY FileItem — live or tombstoned — must survive
+        // pruning. Remapping a still-referenced dir away would give its
+        // files u32::MAX and break the sort order `find_file_index` relies on.
+        let mut referenced = vec![false; self.dirs.len()];
+        for f in self.files.iter() {
+            let idx = f.parent_dir_index() as usize;
+            if idx < referenced.len() {
+                referenced[idx] = true;
+            }
+        }
         let mut live = Vec::with_capacity(self.dirs.len());
         let mut remap = vec![u32::MAX; self.dirs.len()];
         for (idx, dir) in self.dirs.iter().enumerate() {
-            let arena = if dir.is_overflow() {
-                overflow_arena
-            } else {
-                base_arena
-            };
-            let mut scratch = [0u8; crate::simd_path::PATH_BUF_SIZE];
-            let rel = dir.read_relative_path(arena, &mut scratch);
-            let prefix = if rel.is_empty() {
-                String::new()
-            } else {
-                rel.to_string()
-            };
-            let has_files = self.files.iter().any(|f| {
-                !f.is_deleted() && {
-                    let arena = if f.is_overflow() {
-                        overflow_arena
-                    } else {
-                        base_arena
-                    };
-                    let fp = f.relative_path(arena);
-                    prefix.is_empty() || fp.starts_with(&prefix)
-                }
-            });
-            if !dir.is_deleted() && has_files {
-                remap[idx] = live.len() as u32;
-                live.push(dir.clone());
+            if !referenced[idx] {
+                continue;
             }
+            remap[idx] = live.len() as u32;
+            live.push(dir.clone());
         }
         self.dirs = live;
         for file in self.files.iter_mut() {
@@ -1429,6 +1417,24 @@ impl FilePicker {
         let base_arena = self.arena_base_ptr();
         let overflow_arena = self.sync_data.overflow_arena_ptr();
         let frecency = shared_frecency.read()?;
+
+        // The same relative path can be indexed twice — once in the sorted
+        // base region and once in the overflow tail (e.g. after a parent
+        // dir was pruned and the file re-added before the next rescan).
+        // `get_mut_file_by_path` only reaches the first match, so without
+        // this set the overflow twin keeps a stale `git_status` forever
+        // and the two entries disagree in search results.
+        let overflow_rels: ahash::AHashSet<String> =
+            if self.sync_data.base_count < self.sync_data.files.len() {
+                self.sync_data
+                    .overflow_files()
+                    .iter()
+                    .map(|f| f.relative_path(overflow_arena))
+                    .collect()
+            } else {
+                ahash::AHashSet::new()
+            };
+
         status_cache
             .into_iter()
             .try_for_each(|(path, status)| -> Result<(), Error> {
@@ -1447,6 +1453,17 @@ impl FilePicker {
                     let dir_idx = file.parent_dir_index() as usize;
                     if let Some(dir) = self.sync_data.dirs.get_mut(dir_idx) {
                         dir.update_frecency_if_larger(score);
+                    }
+
+                    // Patch the overflow twin too, if one exists — it is
+                    // invisible to `get_mut_file_by_path` once the base
+                    // entry matches first.
+                    if let Some(rel) = self.to_relative_path(&path)
+                        && overflow_rels.contains(rel.as_ref())
+                        && let Some(twin_idx) = self.sync_data.find_overflow_index(rel.as_ref())
+                        && let Some(twin) = self.sync_data.get_file_mut(twin_idx)
+                    {
+                        twin.git_status = Some(status);
                     }
                 } else if path.is_file() {
                     // Git reports this path but the picker doesn't have it.
@@ -1553,6 +1570,12 @@ impl FilePicker {
         let path = path.as_ref();
 
         if let Ok(idx) = self.sync_data.find_file_index(path, &self.base_path) {
+            // The same path may also sit in the overflow tail (added while
+            // its parent dir was missing from the dir table). Keeping both
+            // would show the file twice and let their git_status diverge —
+            // the base entry is authoritative, so drop the twin. Overflow
+            // indices live past `base_count`, so `idx` stays valid.
+            self.remove_overflow_twin(path);
             return self.handle_file_modify(path, FileSlot::Base(idx));
         }
 
@@ -1618,10 +1641,35 @@ impl FilePicker {
         Some(&*self.sync_data.get_file_mut(pos)?)
     }
 
+    /// Drop the overflow-tail copy of `path` if one exists. Used to keep a
+    /// single live `FileItem` per worktree path when a base entry and an
+    /// overflow twin would otherwise coexist. Returns whether one was dropped.
+    fn remove_overflow_twin(&mut self, path: &Path) -> bool {
+        let Some(rel) = self.to_relative_path(path) else {
+            return false;
+        };
+        if let Some(idx) = self.sync_data.find_overflow_index(rel.as_ref()) {
+            self.sync_data.files.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Adds a new file to picker, if the file can not be added returns `None`
     /// which indicates that it's time to trigger a new sync
     #[tracing::instrument(skip(self))]
     pub fn add_new_file(&mut self, path: &Path) -> Option<&FileItem> {
+        // The path may have been deleted between the FS event (or the
+        // overflow re-add in `commit_new_sync`) and now — e.g. a
+        // `git stash`/`reset --hard` wiping files mid-rescan. Indexing a
+        // phantom entry would leave a clean-looking ghost in search
+        // results until the next rescan, so bail out like
+        // `handle_file_modify` does on metadata failure.
+        if !path.is_file() {
+            return None;
+        }
+
         // On Windows `pathdiff::diff_paths` is byte-wise, so a short-name
         // input never shares a prefix with the canonicalized base_path and
         // the resulting relative path becomes absolute. Canonicalize first.
@@ -1664,6 +1712,11 @@ impl FilePicker {
     /// Tombstone a file instead of removing it, keeping base indices stable.
     pub fn remove_file_by_path(&mut self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
+        // A path can be indexed twice (base + overflow tail). Removing only
+        // the base entry would leave the overflow twin live — a phantom
+        // search result for a file that no longer exists — so always drop
+        // the overflow copy too, regardless of which region matched first.
+        let overflow_removed = self.remove_overflow_twin(path);
         match self.sync_data.find_file_index(path, &self.base_path) {
             Ok(index) => {
                 let file = &mut self.sync_data.files[index];
@@ -1692,7 +1745,7 @@ impl FilePicker {
                     self.sync_data.files.remove(abs_pos);
                     true
                 } else {
-                    false
+                    overflow_removed
                 }
             }
         }
@@ -2797,5 +2850,60 @@ mod tests {
         assert_eq!(removed, 1, "only the live overflow file remains to remove");
         assert!(picker.get_overflow_files().is_empty());
         assert_eq!(picker.get_files().len(), before);
+    }
+
+    /// Regression: `prune_empty_dirs` remapped files whose dir was pruned to
+    /// `u32::MAX`, leaving tombstones at stale sorted positions — the
+    /// (parent_dir, filename) binary search in `find_file_index` then missed
+    /// LIVE files and `add_new_file` created overflow duplicates. Every
+    /// base file's parent_dir_index must keep resolving after a prune.
+    #[test]
+    fn prune_keeps_dirs_referenced_by_tombstoned_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_buf = crate::path_utils::canonicalize(dir.path()).unwrap();
+        let base = base_buf.as_path();
+
+        for rel in ["a/x.txt", "b/y.txt", "c/z.txt"] {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x\n").unwrap();
+        }
+
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: base.to_str().unwrap().into(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+
+        // Tombstone b/y.txt (dir b/ now has no live files), then remove a/
+        // outright — both prunes run inside remove_all_files_in_dirs_inner.
+        assert!(picker.remove_file_by_path(base.join("b/y.txt")));
+        picker.remove_all_files_in_dir(base.join("a"));
+
+        let dirs_len = picker.get_dirs().len();
+        for f in picker.get_files() {
+            let parent = f.parent_dir_index() as usize;
+            assert!(
+                parent < dirs_len,
+                "base file {:?} has dangling parent_dir_index {} (dirs={dirs_len})",
+                f.relative_path(picker.arena_base_ptr()),
+                f.parent_dir_index(),
+            );
+        }
+
+        // The tombstoned files must still be findable so a recreate can
+        // resurrect the base entry instead of adding an overflow twin.
+        std::fs::write(base.join("b/y.txt"), b"y2\n").unwrap();
+        assert!(
+            picker
+                .handle_create_or_modify(&base.join("b/y.txt"))
+                .is_some()
+        );
+        assert!(
+            picker.get_overflow_files().is_empty(),
+            "resurrected file must reuse its base slot, not duplicate into overflow"
+        );
     }
 }
