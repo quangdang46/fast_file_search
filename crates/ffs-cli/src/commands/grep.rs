@@ -191,6 +191,8 @@ fn push_path_hit(
         line: 0,
         text: String::new(),
         match_ranges: Vec::new(),
+        column: None,
+        byte_offset: None,
         context_before: Vec::new(),
         context_after: Vec::new(),
     }]);
@@ -333,6 +335,18 @@ EXAMPLES:
   ffs grep -l fixme                        # files-with-matches mode (one path per line)
   ffs grep -C 2 handleSubmit                # 2 lines of context before/after each match
   ffs grep TODO --offset 200                # page past the first 200 matches
+  ffs grep TODO -c                           # per-file match counts (path:count)
+  ffs grep TODO --column -b                  # path:line:column:offset:text rows
+  ffs grep --files -g '*.rs'                 # list searchable files, no search
+  ffs grep TODO --ndjson                     # one JSON object per match, streamed
+  ffs grep TODO --explain                    # show the query plan on stderr
+DETERMINISM:
+  Text output is sorted by (path, line) when the walk finishes within
+  100 ms. On slower walks rows stream in walk order with a ` [streamed]`
+  footer marker, so byte-identical output across runs is guaranteed only
+  for small trees — or by forcing the buffered path with a large
+  FFS_GREP_STREAM_DEADLINE_MS (forces sorted output), or forcing the
+  streamed path with 0. `--sort none` always streams in walk order.
 EXIT CODES:
   0  success — including no matches (use --exit-no-match for rg parity)
   1  runtime error (bad regex with -r, empty needle, bad --root, …)
@@ -341,8 +355,9 @@ pub struct Args {
     /// Pattern. Auto-detected as a regular expression when it contains any
     /// regex metacharacter (`.`, `*`, `+`, `?`, `^`, `$`, `[`, `(`, `|`, `\`).
     /// Force literal interpretation with `--fixed-strings`, or force regex
-    /// with `--regex`.
-    pub needle: String,
+    /// with `--regex`. Not required with `--files` (no pattern is searched).
+    #[arg(required_unless_present = "files")]
+    pub needle: Option<String>,
 
     /// Maximum lines emitted total across all files.
     #[arg(long, default_value_t = 200)]
@@ -469,6 +484,65 @@ pub struct Args {
     /// never truncated.
     #[arg(long = "max-columns")]
     pub max_columns: Option<usize>,
+
+    /// Print the count of matching lines per file (`path:count`, like
+    /// `rg --count`) instead of the matches themselves. With `-o` it
+    /// counts matches, not lines (rg parity). Scans the whole tree:
+    /// `--limit`/`--offset` are ignored in this mode, `--max-count`
+    /// still caps matches per file. Ignored when `-l` /
+    /// `--files-without-match` is also given (rg lets the path mode win).
+    #[arg(short = 'c', long, conflicts_with = "group")]
+    pub count: bool,
+
+    /// Number of threads for the parallel walk and per-file parallel
+    /// search (like `rg -j/--threads`). Default: available parallelism,
+    /// capped at 8. `-j 1` forces a single-threaded walk.
+    #[arg(short = 'j', long, value_parser = clap::value_parser!(u64).range(1..=64))]
+    pub threads: Option<u64>,
+
+    /// Result ordering (like `rg --sort`): `path` (default) sorts rows by
+    /// (path, line); `none` keeps walk order — text rows stream out as
+    /// found (with a ` [streamed]` footer marker) and JSON hits stay in
+    /// arrival order. `--group` always orders by file.
+    #[arg(long, default_value = "path", value_parser = ["path", "none"])]
+    pub sort: String,
+
+    /// Print the 1-based byte column of the first match on each line
+    /// (`path:line:column:text`, like `rg --column`). Byte-based, so a
+    /// multibyte char before the match counts its full UTF-8 width.
+    /// No column is printed for `-v` lines (rg parity: they have no match).
+    #[arg(long)]
+    pub column: bool,
+
+    /// Print the 0-based byte offset of each matching line's start in its
+    /// file (`path:line:offset:text`, like `rg --byte-offset`). With `-o`
+    /// it is the match's own offset instead. Combines with `--column`
+    /// as `path:line:column:offset:text`.
+    #[arg(short = 'b', long = "byte-offset")]
+    pub byte_offset: bool,
+
+    /// List every file that would be searched, one per line (like
+    /// `rg --files`), and exit — no pattern is needed or used. Honors
+    /// `--hidden`, `--no-ignore`, `-g` and `--threads`. Paths are
+    /// absolute unless `--compact` (rg prints relative paths; ffs prints
+    /// absolute paths by default, like its `-l` mode). Sorted by path
+    /// unless `--sort none`.
+    #[arg(long, conflicts_with = "group", conflicts_with = "count")]
+    pub files: bool,
+
+    /// Print the resolved query plan to stderr (matcher, case mode,
+    /// globs, threads, sort mode, bigram prefilter, …) and then search
+    /// normally. Stdout stays machine-readable. Alias `--debug-query`.
+    #[arg(long, visible_alias = "debug-query")]
+    pub explain: bool,
+
+    /// Stream one JSON object per match (NDJSON): each line is
+    /// `{"type":"match","data":{...}}` followed by a final
+    /// `{"type":"summary","data":{...}}` line. Rows arrive in walk order
+    /// (like `rg --json`); `--sort` is ignored and `--format` is
+    /// overridden. JSON output is never column-truncated.
+    #[arg(long, conflicts_with = "group", conflicts_with = "count")]
+    pub ndjson: bool,
 }
 
 impl Args {
@@ -487,9 +561,19 @@ impl Args {
     }
 }
 
-/// One emitted display row before it's wrapped into a `GrepHit`:
-/// `(line number, display text, match ranges within that text)`.
-type LineHit = (u32, String, Vec<(u32, u32)>);
+/// One emitted display row before it's wrapped into a `GrepHit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LineHit {
+    line: u32,
+    text: String,
+    match_ranges: Vec<(u32, u32)>,
+    /// 1-based byte column of the first match on this row; 0 when the row
+    /// has no match (e.g. `-v` lines, which rg also prints without a column).
+    column: u32,
+    /// Byte offset of the row's line start in the file; with `-o` the
+    /// match's own offset instead (rg `--byte-offset` parity).
+    byte_offset: u64,
+}
 
 /// Truncate a display line to `max` columns (chars) for `--max-columns`,
 /// appending `…`. Match ranges past the cut are dropped, ranges straddling
@@ -537,9 +621,35 @@ fn render_hit_compact(h: &GrepHit, null_sep: bool, max_columns: Option<usize>) -
         out.push_str(&h.path);
         out.push(':');
         out.push_str(&h.line.to_string());
+        if let Some(c) = h.column {
+            out.push(':');
+            out.push_str(&c.to_string());
+        }
+        if let Some(o) = h.byte_offset {
+            out.push(':');
+            out.push_str(&o.to_string());
+        }
         out.push_str(": ");
         out.push_str(&text);
         out.push('\n');
+    }
+    out
+}
+
+/// Shared `path:line[:column][:offset]` prefix for the verbose renderer.
+fn line_prefix(h: &GrepHit) -> String {
+    let path_spec = super::render::path_spec();
+    let line_spec = super::render::line_spec();
+    let mut out = super::render::colorize(&h.path, &path_spec);
+    out.push(':');
+    out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
+    if let Some(c) = h.column {
+        out.push(':');
+        out.push_str(&super::render::colorize(&c.to_string(), &line_spec));
+    }
+    if let Some(o) = h.byte_offset {
+        out.push(':');
+        out.push_str(&super::render::colorize(&o.to_string(), &line_spec));
     }
     out
 }
@@ -549,7 +659,6 @@ fn render_hit_compact(h: &GrepHit, null_sep: bool, max_columns: Option<usize>) -
 fn render_hit_verbose(h: &GrepHit, null_sep: bool, max_columns: Option<usize>) -> String {
     let mut out = String::new();
     let path_spec = super::render::path_spec();
-    let line_spec = super::render::line_spec();
     if h.line == 0 {
         out.push_str(&super::render::colorize(&h.path, &path_spec));
         out.push(if null_sep { '\0' } else { '\n' });
@@ -563,9 +672,7 @@ fn render_hit_verbose(h: &GrepHit, null_sep: bool, max_columns: Option<usize>) -
         out.push('\n');
     }
     let (text, ranges) = truncate_display(&h.text, &h.match_ranges, max_columns);
-    out.push_str(&super::render::colorize(&h.path, &path_spec));
-    out.push(':');
-    out.push_str(&super::render::colorize(&h.line.to_string(), &line_spec));
+    out.push_str(&line_prefix(h));
     out.push_str(": ");
     out.push_str(&super::render::colorize_matches(&text, &ranges));
     out.push('\n');
@@ -591,6 +698,15 @@ struct GrepHit {
     /// highlighting. Omitted from JSON when empty (e.g. `-l` mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     match_ranges: Vec<(u32, u32)>,
+    /// 1-based byte column of the first match on this row (`--column`).
+    /// Omitted unless the flag was passed (and never set for `-v` rows,
+    /// which have no match).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column: Option<u32>,
+    /// Byte offset of the line's start in the file (`--byte-offset`; with
+    /// `-o` the match's own offset). Omitted unless the flag was passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byte_offset: Option<u64>,
     /// Lines immediately before `line`, in file order. Only populated when
     /// `-B`/`-C` was requested.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -618,6 +734,34 @@ struct GrepResult {
     /// Number of matches found up to the `offset + limit` cutoff. Exact
     /// total when `truncated` is false; a lower bound otherwise.
     total_matches_at_least: usize,
+    schema: &'static str,
+}
+
+/// One file's entry in a `--count` result: matching lines (or matches
+/// with `-o`) found in that file.
+#[derive(Debug, Serialize)]
+struct GrepCount {
+    path: String,
+    count: usize,
+}
+
+/// `--count` payload: per-file counts instead of match rows. The scan
+/// runs to the end, so `total_matches` is exact here.
+#[derive(Debug, Serialize)]
+struct GrepCountResult {
+    needle: String,
+    counts: Vec<GrepCount>,
+    total_files_searched: usize,
+    total_matches: usize,
+    mode: &'static str,
+    schema: &'static str,
+}
+
+/// `--files` payload: the searchable file list.
+#[derive(Debug, Serialize)]
+struct FilesResult {
+    files: Vec<String>,
+    total_files: usize,
     schema: &'static str,
 }
 
@@ -715,13 +859,13 @@ enum Matcher {
 }
 
 impl Matcher {
-    fn build(args: &Args) -> Result<(Self, &'static str)> {
+    fn build(needle: &str, args: &Args) -> Result<(Self, &'static str)> {
         // Smart case: -s forces sensitive, -i forces insensitive; otherwise
         // a pattern with any uppercase => sensitive (rg --smart-case).
         let smart_case_sensitive = if args.ignore_case {
             false
         } else {
-            args.case_sensitive || args.needle.chars().any(|c| c.is_uppercase())
+            args.case_sensitive || needle.chars().any(|c| c.is_uppercase())
         };
 
         // The literal matcher folds ASCII only, so a case-insensitive `café`
@@ -730,7 +874,7 @@ impl Matcher {
         // is keyed purely on the bytes being non-ASCII — gating it on the
         // "looks like a regex" heuristic left `café(x)` on the ASCII-only
         // path, where it silently matched nothing.
-        let needs_unicode_fold = !smart_case_sensitive && !args.needle.is_ascii();
+        let needs_unicode_fold = !smart_case_sensitive && !needle.is_ascii();
 
         // Does the needle carry regex semantics? `-F` says never. Otherwise
         // `-r` forces it, and an unforced pattern counts as a regex when it
@@ -746,13 +890,13 @@ impl Matcher {
             // Auto-detect: a pattern with regex metacharacters that fails
             // to compile is treated as literal, but that must not be
             // silent — warn so a typo'd regex is not mistaken for no-match.
-            if looks_like_regex(&args.needle) && regex::Regex::new(&args.needle).is_err() {
+            if looks_like_regex(needle) && regex::Regex::new(needle).is_err() {
                 eprintln!(
                     "warning: pattern {:?} looks like a regex but does not compile; searching literally (use -F to silence, -r to error)",
-                    args.needle
+                    needle
                 );
             }
-            looks_like_regex(&args.needle) && regex::Regex::new(&args.needle).is_ok()
+            looks_like_regex(needle) && regex::Regex::new(needle).is_ok()
         };
 
         let use_regex = needle_is_regex || needs_unicode_fold;
@@ -772,18 +916,18 @@ impl Matcher {
             let re = if needle_is_regex {
                 // The user asked for regex, or the pattern has plausible
                 // metacharacters: use it verbatim and surface compile errors.
-                build(args.needle.clone())
-                    .map_err(|e| anyhow::anyhow!("invalid regex {:?}: {e}", args.needle))?
+                build(needle.to_string())
+                    .map_err(|e| anyhow::anyhow!("invalid regex {:?}: {e}", needle))?
             } else {
-                build(regex::escape(&args.needle))
-                    .map_err(|e| anyhow::anyhow!("invalid pattern {:?}: {e}", args.needle))?
+                build(regex::escape(needle))
+                    .map_err(|e| anyhow::anyhow!("invalid pattern {:?}: {e}", needle))?
             };
             Ok((Matcher::Regex(re), "regex"))
         } else {
             let needle_bytes = if smart_case_sensitive {
-                args.needle.as_bytes().to_vec()
+                needle.as_bytes().to_vec()
             } else {
-                args.needle.to_lowercase().into_bytes()
+                needle.to_lowercase().into_bytes()
             };
             Ok((
                 Matcher::Literal {
@@ -1062,15 +1206,30 @@ fn collect_line_hits(
     only_matching: bool,
     invert_match: bool,
     base_line: u32,
+    base_offset: usize,
 ) -> Vec<LineHit> {
     let mut line_hits: Vec<LineHit> = Vec::new();
     let mut tracker = LineTracker::new(base_line);
     if invert_match {
-        // -v: every NON-matching line is a hit (rg semantics).
+        // -v: every NON-matching line is a hit (rg semantics). Line-start
+        // byte offsets come from the raw bytes (one memchr pass), not the
+        // lossy display text, so they stay exact on non-UTF-8 content.
         let text = String::from_utf8_lossy(content);
+        let mut line_starts = vec![0usize];
+        for p in memchr::memchr_iter(b'\n', content) {
+            line_starts.push(p + 1);
+        }
+        let line_start_at =
+            |idx: usize| -> u64 { line_starts.get(idx).copied().unwrap_or(content.len()) as u64 };
         if !matcher.is_match(content) {
             for (idx, line_text) in text.lines().enumerate() {
-                line_hits.push((base_line + idx as u32, line_text.to_string(), Vec::new()));
+                line_hits.push(LineHit {
+                    line: base_line + idx as u32,
+                    text: line_text.to_string(),
+                    match_ranges: Vec::new(),
+                    column: 0,
+                    byte_offset: line_start_at(idx) + base_offset as u64,
+                });
                 if line_hits.len() >= max_count {
                     break;
                 }
@@ -1095,7 +1254,13 @@ fn collect_line_hits(
                     mi += 1;
                     continue;
                 }
-                line_hits.push((line, line_text.to_string(), Vec::new()));
+                line_hits.push(LineHit {
+                    line,
+                    text: line_text.to_string(),
+                    match_ranges: Vec::new(),
+                    column: 0,
+                    byte_offset: line_start_at(idx) + base_offset as u64,
+                });
                 if line_hits.len() >= max_count {
                     break;
                 }
@@ -1107,7 +1272,7 @@ fn collect_line_hits(
             if per_file >= max_count {
                 break;
             }
-            let (line, _) = tracker.line_at(content, off);
+            let (line, line_start) = tracker.line_at(content, off);
             let snippet = &content[off.min(content.len())..end.min(content.len())];
             let text = String::from_utf8_lossy(snippet).replace('\n', "\\n");
             let range = if text.is_empty() {
@@ -1115,7 +1280,13 @@ fn collect_line_hits(
             } else {
                 vec![(0, text.len() as u32)]
             };
-            line_hits.push((line, text, range));
+            line_hits.push(LineHit {
+                line,
+                text,
+                match_ranges: range,
+                column: (off.saturating_sub(line_start) + 1) as u32,
+                byte_offset: (base_offset + off) as u64,
+            });
         }
     } else {
         // Default: merge same-line matches into one row carrying all
@@ -1132,16 +1303,16 @@ fn collect_line_hits(
                 && end <= content.len()
                 && memchr::memchr(b'\n', &content[off..end]).is_some();
             if let Some(last) = line_hits.last_mut() {
-                if last.0 == line {
+                if last.line == line {
                     if let Some(r) = range_for(
                         content,
-                        last.1.len() as u32,
+                        last.text.len() as u32,
                         off,
                         end,
                         line_start,
                         multiline,
                     ) {
-                        last.2.push(r);
+                        last.match_ranges.push(r);
                     }
                     continue;
                 }
@@ -1153,7 +1324,18 @@ fn collect_line_hits(
                 String::from_utf8_lossy(slice).into_owned()
             };
             let range = range_for(content, text.len() as u32, off, end, line_start, multiline);
-            line_hits.push((line, text, range.into_iter().collect()));
+            line_hits.push(LineHit {
+                line,
+                text,
+                match_ranges: range.into_iter().collect(),
+                // Column is the byte column of the first match on the line
+                // (rg counts bytes, so a multibyte char counts its full
+                // UTF-8 width); later matches on the same line keep it.
+                // Saturating: a match starting exactly on `\n` (e.g. `$`)
+                // is assigned to the next line, so off < line_start.
+                column: (off.saturating_sub(line_start) + 1) as u32,
+                byte_offset: (base_offset + line_start) as u64,
+            });
         }
     }
     line_hits
@@ -1222,7 +1404,15 @@ fn search_content_parallel(
 ) -> Vec<LineHit> {
     let chunks = line_chunks(content, threads);
     if chunks.len() <= 1 {
-        return collect_line_hits(content, matcher, max_count, only_matching, invert_match, 1);
+        return collect_line_hits(
+            content,
+            matcher,
+            max_count,
+            only_matching,
+            invert_match,
+            1,
+            0,
+        );
     }
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(chunks.len());
@@ -1235,6 +1425,7 @@ fn search_content_parallel(
                     only_matching,
                     invert_match,
                     base_line,
+                    start,
                 )
             }));
         }
@@ -1256,6 +1447,9 @@ enum Collected {
         total_files: usize,
     },
     Streamed {
+        total_matches_at_least: usize,
+    },
+    Ndjson {
         total_matches_at_least: usize,
     },
 }
@@ -1449,13 +1643,192 @@ fn collect_hits(
     }
 }
 
-pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
-    if args.needle.is_empty() {
-        return Err(anyhow::anyhow!(
-            "ffs grep: needle is empty; pass a non-empty pattern"
-        ));
+/// Options for the NDJSON collector (subset of `CollectOpts`).
+struct NdjsonOpts {
+    take: usize,
+    offset: usize,
+    limit: usize,
+    path_only_mode: bool,
+    total_files_hint: usize,
+}
+
+/// NDJSON streaming (`--ndjson`): one `{"type":"match","data":{...}}`
+/// line per hit as batches arrive — walk order, no sorting, no deadline
+/// (like `rg --json`) — then a final `{"type":"summary",...}` line.
+/// Returns `(total_matches_at_least, total_files)`; the caller only
+/// needs the count for `--exit-no-match`.
+fn collect_ndjson(
+    rx: mpsc::Receiver<Vec<GrepHit>>,
+    opts: NdjsonOpts,
+    file_counter: &AtomicUsize,
+    needle: &str,
+    mode: &'static str,
+) -> (usize, usize) {
+    use std::io::Write;
+    let total_files = if opts.total_files_hint == usize::MAX {
+        file_counter.load(Ordering::Relaxed)
+    } else {
+        opts.total_files_hint
+    };
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut seen = 0usize;
+    let mut skipped = 0usize;
+    let mut emitted = 0usize;
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Ok(batch) = rx.recv() {
+        for h in batch {
+            if opts.path_only_mode {
+                // Bare paths only, deduped (same rule as the text streamer).
+                if h.line != 0 || !seen_paths.insert(h.path.clone()) {
+                    continue;
+                }
+            }
+            seen += 1;
+            if seen > opts.take {
+                continue;
+            }
+            if skipped < opts.offset {
+                skipped += 1;
+                continue;
+            }
+            if emitted >= opts.limit {
+                continue;
+            }
+            // GrepHit serializes with its normal JSON fields (column /
+            // byte_offset only when the flags were passed); JSON is never
+            // colourised or column-truncated.
+            let line = serde_json::to_string(&serde_json::json!({
+                "type": "match",
+                "data": h,
+            }))
+            .unwrap_or_default();
+            let _ = out.write_all(line.as_bytes());
+            let _ = out.write_all(b"\n");
+            emitted += 1;
+        }
+        // Flush per batch so the first objects reach the pipe promptly.
+        let _ = out.flush();
     }
-    let (matcher, mode) = Matcher::build(&args)?;
+    let total_matches_at_least = seen.min(opts.take);
+    let truncated = seen >= opts.take;
+    let summary = serde_json::to_string(&serde_json::json!({
+        "type": "summary",
+        "data": {
+            "needle": needle,
+            "mode": mode,
+            "total_matches": total_matches_at_least,
+            "total_files_searched": total_files,
+            "truncated": truncated,
+        },
+    }))
+    .unwrap_or_default();
+    let _ = out.write_all(summary.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+    (total_matches_at_least, total_files)
+}
+
+/// `--files`: list every file that would be searched, one per line, and
+/// exit. Honors `--hidden`, `--no-ignore`, `-g` and `--threads`. Paths
+/// are absolute unless `--compact` (then relative to the root), sorted by
+/// path unless `--sort none`. JSON emits the file list as one object.
+fn list_files(args: &Args, root: &Path, format: OutputFormat) -> Result<()> {
+    let globs = build_glob_filter(&args.globs)?;
+    let threads = args.threads.map(|t| t as usize).unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(8)
+    });
+    let compact_root = args
+        .compact
+        .then(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    let root_buf = root.to_path_buf();
+    let out: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let walker = {
+        let mut b = ignore::WalkBuilder::new(root);
+        b.hidden(!args.hidden)
+            .git_ignore(!args.no_ignore)
+            .git_exclude(!args.no_ignore)
+            .git_global(!args.no_ignore)
+            .ignore(!args.no_ignore)
+            .follow_links(false)
+            .threads(threads);
+        b.build_parallel()
+    };
+    walker.run(|| {
+        let out = &out;
+        let globs = &globs;
+        let root_buf = &root_buf;
+        Box::new(move |entry| {
+            let Ok(e) = entry else {
+                return ignore::WalkState::Continue;
+            };
+            if !e.file_type().is_some_and(|t| t.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let path = e.into_path();
+            if let Some(gf) = globs {
+                if !gf.matches(root_buf, &path) {
+                    return ignore::WalkState::Continue;
+                }
+            }
+            if let Ok(mut guard) = out.lock() {
+                guard.push(path);
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut files: Vec<String> = out
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| match &compact_root {
+            Some(r) => {
+                let abs = p.canonicalize().unwrap_or_else(|_| p.clone());
+                abs.strip_prefix(r)
+                    .map(|rel| rel.to_path_buf())
+                    .unwrap_or_else(|_| p.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            None => p.to_string_lossy().into_owned(),
+        })
+        .collect();
+    if args.sort != "none" {
+        files.sort();
+    }
+    let payload = FilesResult {
+        total_files: files.len(),
+        files,
+        schema: "v1",
+    };
+    let null_sep = args.null;
+    super::emit(format, &payload, |p| {
+        let mut out = String::new();
+        for f in &p.files {
+            out.push_str(f);
+            out.push(if null_sep { '\0' } else { '\n' });
+        }
+        out
+    })
+}
+
+pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
+    // `--files` lists searchable files and never searches: no pattern is
+    // needed, and every search flag except the walk filters is ignored.
+    if args.files {
+        return list_files(&args, root, format);
+    }
+    let needle = match args.needle.as_deref() {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => {
+            return Err(anyhow::anyhow!(
+                "ffs grep: needle is empty; pass a non-empty pattern"
+            ));
+        }
+    };
+    let (matcher, mode) = Matcher::build(&needle, &args)?;
 
     // Bigram prefilter: only safe (and helpful) for literal patterns.
     // We try to load the persisted index; on miss we just scan everything.
@@ -1508,10 +1881,18 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     let total_files: usize = bigram.as_ref().map_or(usize::MAX, |idx| idx.file_count());
     let limit = args.limit;
     let offset = args.offset;
+    // `--count` scans the whole tree for exact per-file counts (rg parity):
+    // no `take` cutoff, and `--limit`/`--offset` are ignored in this mode.
+    // `-l`/`--files-without-match` win over `--count` (rg behaviour).
+    let count_mode = args.count && !args.files_with_matches && !args.files_without_match;
     // The walk stops as soon as `take` matches are found rather than `limit`,
     // so a page past the first one (`--offset`) doesn't force a full re-scan
     // of everything before it — we just scan a little further and slice.
-    let take = offset.saturating_add(limit);
+    let take = if count_mode {
+        usize::MAX
+    } else {
+        offset.saturating_add(limit)
+    };
     // `--limit 0` (with no offset) scans nothing — the "[no matches]" message
     // would be a lie, so renderers get an explicit marker instead.
     let limit_zero = take == 0;
@@ -1553,20 +1934,66 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     let unreadable_dirs = AtomicUsize::new(0);
     let stop = std::sync::atomic::AtomicBool::new(false);
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .min(8);
+    // `-j` overrides the walker/per-file thread count (rg parity); default
+    // is available parallelism capped at 8 to avoid IO thrash.
+    let threads = args.threads.map(|t| t as usize).unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(8)
+    });
+    // `--sort none` keeps walk order: text rows stream out as found (the
+    // deadline is forced to 0) and JSON/count hits skip the sort step.
+    let sort_none = args.sort == "none";
+    let ndjson = args.ndjson;
+
+    // `--explain` prints the resolved query plan to stderr (stdout stays
+    // machine-readable). The bigram candidate count is known by now.
+    if args.explain {
+        eprintln!(
+            "query plan: needle={needle:?} mode={mode} case={} whole_word={} \
+             globs={:?} hidden={} no_ignore={} root={} threads={threads} \
+             sort={} limit={limit} offset={offset} max_count={} \
+             bigram={} count={count_mode} ndjson={ndjson} format={format:?}",
+            if args.ignore_case {
+                "insensitive"
+            } else if args.case_sensitive {
+                "sensitive"
+            } else {
+                "smart-case"
+            },
+            args.word_regexp,
+            args.globs,
+            args.hidden,
+            args.no_ignore,
+            root.display(),
+            args.sort,
+            if max_count == usize::MAX {
+                0
+            } else {
+                max_count
+            },
+            match &candidate_paths {
+                Some(paths) => format!("loaded ({} candidate files)", paths.len()),
+                None => "not loaded".to_string(),
+            },
+        );
+    }
 
     // Bounded channel (fd: 2 x threads) between search workers and the
     // printer: workers block when the printer falls behind instead of
     // accumulating an unbounded hit Vec. The walk thread owns the sender,
     // so the channel closes exactly when the walk ends.
     let (hits_tx, hits_rx) = mpsc::sync_channel::<Vec<GrepHit>>(threads * 2);
-    // Text output streams (sort-or-stream deadline); JSON and --group keep
-    // the buffered path because their totals are part of the payload.
-    let stream_text = matches!(format, OutputFormat::Text) && !args.group;
-    let deadline = stream_deadline();
+    // Text output streams (sort-or-stream deadline); JSON, --group and
+    // --count keep the buffered path because their totals are part of the
+    // payload. NDJSON has its own streaming collector below.
+    let stream_text = matches!(format, OutputFormat::Text) && !args.group && !count_mode && !ndjson;
+    let deadline = if sort_none && stream_text {
+        Duration::ZERO
+    } else {
+        stream_deadline()
+    };
 
     // rg parity: --hidden disables the hidden-file filter, --no-ignore
     // disables gitignore/.ignore handling. `standard_filters(true)` is
@@ -1610,6 +2037,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                     (invert_match, only_matching, search_text);
                 let (files_with_matches, files_without_match) =
                     (files_with_matches, files_without_match);
+                let (show_column, show_byte_offset) = (args.column, args.byte_offset);
                 let rel_of = |p: &Path| -> PathBuf {
                     match &compact_root {
                         Some(r) => {
@@ -1780,7 +2208,15 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                             threads,
                         )
                     } else {
-                        collect_line_hits(bytes, matcher, max_count, only_matching, invert_match, 1)
+                        collect_line_hits(
+                            bytes,
+                            matcher,
+                            max_count,
+                            only_matching,
+                            invert_match,
+                            1,
+                            0,
+                        )
                     };
 
                     if line_hits.is_empty() {
@@ -1820,14 +2256,18 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                     let disp_path = rel_of(&path).to_string_lossy().into_owned();
                     let local_hits: Vec<GrepHit> = line_hits
                         .into_iter()
-                        .map(|(line, text, match_ranges)| {
+                        .map(|h| {
                             let (context_before, context_after) =
-                                context_slice(line, before_context, after_context);
+                                context_slice(h.line, before_context, after_context);
                             GrepHit {
                                 path: disp_path.clone(),
-                                line,
-                                text,
-                                match_ranges,
+                                line: h.line,
+                                text: h.text,
+                                match_ranges: h.match_ranges,
+                                // `-v` rows carry column 0 (no match) — rg
+                                // prints them without a column.
+                                column: (show_column && h.column > 0).then_some(h.column),
+                                byte_offset: show_byte_offset.then_some(h.byte_offset),
                                 context_before,
                                 context_after,
                             }
@@ -1847,24 +2287,45 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                 })
             })
         });
-        let out = collect_hits(
-            hits_rx,
-            CollectOpts {
-                deadline,
-                stream_text,
-                take,
-                offset,
-                limit,
-                compact,
-                null_sep,
-                max_columns,
-                path_only_mode,
-                limit_zero,
-                total_files_hint: total_files,
-            },
-            &file_counter,
-        );
-        let _ = walk.join();
+        let out = if ndjson {
+            let (total_matches_at_least, _total_files) = collect_ndjson(
+                hits_rx,
+                NdjsonOpts {
+                    take,
+                    offset,
+                    limit,
+                    path_only_mode,
+                    total_files_hint: total_files,
+                },
+                &file_counter,
+                &needle,
+                mode,
+            );
+            let _ = walk.join();
+            Collected::Ndjson {
+                total_matches_at_least,
+            }
+        } else {
+            let out = collect_hits(
+                hits_rx,
+                CollectOpts {
+                    deadline,
+                    stream_text,
+                    take,
+                    offset,
+                    limit,
+                    compact,
+                    null_sep,
+                    max_columns,
+                    path_only_mode,
+                    limit_zero,
+                    total_files_hint: total_files,
+                },
+                &file_counter,
+            );
+            let _ = walk.join();
+            out
+        };
         // Honesty note (N2): unreadable directories are skipped, not
         // searched — say so on stderr instead of silently reporting
         // "[no matches]". Exit code and stdout are unchanged.
@@ -1893,8 +2354,20 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
             }
             return Ok(());
         }
+        Collected::Ndjson {
+            total_matches_at_least,
+        } => {
+            if exit_no_match && total_matches_at_least == 0 {
+                exit_no_match_code();
+            }
+            return Ok(());
+        }
     };
-    hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    // `--sort none` keeps walk order (JSON/count); the default sorts rows
+    // by (path, line) for deterministic output.
+    if !sort_none {
+        hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    }
     // We stopped scanning at `take` (= offset + limit), so anything found up
     // to that cutoff is either the exact total (fewer than `take`) or a lower
     // bound on it (exactly `take`, meaning more may exist past the cutoff).
@@ -1911,6 +2384,8 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
                 line: 0,
                 text: String::new(),
                 match_ranges: Vec::new(),
+                column: None,
+                byte_offset: None,
                 context_before: Vec::new(),
                 context_after: Vec::new(),
             })
@@ -1923,6 +2398,57 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     // there may be more beyond it that we deliberately didn't scan for.
     let total_matches_at_least = hits.len();
     let truncated = hits.len() >= take;
+
+    // `--count`: per-file counts (`path:count`). One count per emitted row
+    // per file — matching lines by default, matches with `-o` (rg parity).
+    // `--limit`/`--offset` are ignored (the scan already ran to the end);
+    // paths are sorted unless `--sort none`.
+    if count_mode {
+        let total = total_matches_at_least;
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for h in &hits {
+            match index.get(h.path.as_str()) {
+                Some(&i) => counts[i].1 += 1,
+                None => {
+                    index.insert(h.path.as_str(), counts.len());
+                    counts.push((h.path.clone(), 1));
+                }
+            }
+        }
+        if !sort_none {
+            counts.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let payload = GrepCountResult {
+            needle: needle.clone(),
+            counts: counts
+                .iter()
+                .map(|(path, count)| GrepCount {
+                    path: path.clone(),
+                    count: *count,
+                })
+                .collect(),
+            total_files_searched: total_files,
+            total_matches: total,
+            mode,
+            schema: "v1",
+        };
+        let result = super::emit(format, &payload, |p| {
+            let mut out = String::new();
+            for c in &p.counts {
+                out.push_str(&c.path);
+                out.push(':');
+                out.push_str(&c.count.to_string());
+                out.push(if null_sep { '\0' } else { '\n' });
+            }
+            out
+        });
+        if exit_no_match && total == 0 {
+            exit_no_match_code();
+        }
+        return result;
+    }
+
     if offset > 0 {
         hits = if offset >= hits.len() {
             Vec::new()
@@ -1933,7 +2459,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
 
     // When --group is set, emit symbol-grouped output instead
     if args.group {
-        let grouped = build_grouped_result(&args.needle, &hits, mode);
+        let grouped = build_grouped_result(&needle, &hits, mode);
         let no_match = grouped.files.is_empty();
         let result = super::emit(format, &grouped, |p| {
             let mut out = String::new();
@@ -1973,7 +2499,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         // Paths were already relativized at hit time (`rel_of`), so the
         // renderer just emits `rel:line:text` rows.
         let payload = GrepResult {
-            needle: args.needle,
+            needle: needle.clone(),
             hits,
             total_files_searched: total_files,
             mode,
@@ -2025,7 +2551,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     }
 
     let payload = GrepResult {
-        needle: args.needle,
+        needle: needle.clone(),
         hits,
         total_files_searched: total_files,
         mode,
@@ -2598,7 +3124,7 @@ mod tests {
     fn parallel_matches_serial_default() {
         let data = sample_lines();
         let m = literal_matcher(b"TODO");
-        let serial = collect_line_hits(&data, &m, usize::MAX, false, false, 1);
+        let serial = collect_line_hits(&data, &m, usize::MAX, false, false, 1, 0);
         let parallel = search_content_parallel(&data, &m, usize::MAX, false, false, 4);
         assert_eq!(parallel, serial);
         assert!(!serial.is_empty());
@@ -2608,7 +3134,7 @@ mod tests {
     fn parallel_matches_serial_only_matching() {
         let data = sample_lines();
         let m = literal_matcher(b"TODO");
-        let serial = collect_line_hits(&data, &m, usize::MAX, true, false, 1);
+        let serial = collect_line_hits(&data, &m, usize::MAX, true, false, 1, 0);
         let parallel = search_content_parallel(&data, &m, usize::MAX, true, false, 4);
         assert_eq!(parallel, serial);
     }
@@ -2617,7 +3143,7 @@ mod tests {
     fn parallel_matches_serial_invert() {
         let data = sample_lines();
         let m = literal_matcher(b"TODO");
-        let serial = collect_line_hits(&data, &m, usize::MAX, false, true, 1);
+        let serial = collect_line_hits(&data, &m, usize::MAX, false, true, 1, 0);
         let parallel = search_content_parallel(&data, &m, usize::MAX, false, true, 4);
         assert_eq!(parallel, serial);
     }
@@ -2631,7 +3157,7 @@ mod tests {
             whole_word: false,
             word_unicode: true,
         };
-        let serial = collect_line_hits(&data, &m, usize::MAX, false, false, 1);
+        let serial = collect_line_hits(&data, &m, usize::MAX, false, false, 1, 0);
         let parallel = search_content_parallel(&data, &m, usize::MAX, false, false, 4);
         assert_eq!(parallel, serial);
     }
@@ -2640,11 +3166,40 @@ mod tests {
     fn collect_line_hits_multiline_regex_span() {
         let data = b"foo\nbar foo\nbaz\n";
         let m = Matcher::Regex(regex::bytes::Regex::new("foo\nbar").unwrap());
-        let hits = collect_line_hits(data, &m, usize::MAX, false, false, 1);
+        let hits = collect_line_hits(data, &m, usize::MAX, false, false, 1, 0);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, 1);
-        assert_eq!(hits[0].1, "foo\\nbar");
-        assert_eq!(hits[0].2, vec![(0, 8)]);
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(hits[0].text, "foo\\nbar");
+        assert_eq!(hits[0].match_ranges, vec![(0, 8)]);
+    }
+
+    #[test]
+    fn line_hit_column_and_byte_offset() {
+        // `café` is 5 bytes, so TODO on line 2 sits at byte column 7 and
+        // the line starts at byte offset 12 ("hello world\n").
+        let data = "hello world\ncafé TODO here\nsecond TODO\n".as_bytes();
+        let m = literal_matcher(b"TODO");
+        let hits = collect_line_hits(data, &m, usize::MAX, false, false, 1, 0);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[0].column, 7);
+        assert_eq!(hits[0].byte_offset, 12);
+        assert_eq!(hits[1].line, 3);
+        assert_eq!(hits[1].column, 8);
+        assert_eq!(hits[1].byte_offset, 12 + 16);
+        // -o: one row per match, column/offset of the match itself.
+        let hits = collect_line_hits(data, &m, usize::MAX, true, false, 1, 0);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].column, 7);
+        assert_eq!(hits[0].byte_offset, 12 + 6);
+        assert_eq!(hits[1].column, 8);
+        assert_eq!(hits[1].byte_offset, 12 + 16 + 7);
+        // -v: non-matching lines carry no column but keep line offsets.
+        let hits = collect_line_hits(data, &m, usize::MAX, false, true, 1, 0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(hits[0].column, 0);
+        assert_eq!(hits[0].byte_offset, 0);
     }
 
     #[test]
