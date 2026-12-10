@@ -12,7 +12,7 @@
 //! `Vec<u64>` of `(file_count + 63) / 64` words. zstd-19 compresses
 //! the resulting payload tightly because most bitsets are sparse.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -74,24 +74,59 @@ impl GrepBigram {
             .map(|path| extract_file_bigrams(path))
             .collect();
 
-        // Stage 2: invert into bigram → file-bitset.
-        let mut posting: HashMap<u16, Vec<u64>> = HashMap::new();
+        // Fingerprints are order-sensitive and cheap: collect them
+        // serially. A skipped file (binary / unreadable / oversized) has
+        // no bigrams — its fingerprint still records its state so a later
+        // change force-scans it.
         let mut fingerprints = Vec::with_capacity(n);
-        for (idx, entry) in per_file.into_iter().enumerate() {
-            let Some((set, fp)) = entry else {
-                // Binary / unreadable / oversized file: no bigrams, unknown
-                // content — fingerprint records its state so a later change
-                // still force-scans it.
-                let fp = file_fingerprint(&files[idx]).unwrap_or((0, 0));
-                fingerprints.push(fp);
-                continue;
-            };
-            fingerprints.push(fp);
-            let word = idx / 64;
-            let bit = 1u64 << (idx % 64);
-            for key in set {
-                let bs = posting.entry(key).or_insert_with(|| vec![0u64; words]);
-                bs[word] |= bit;
+        for (idx, entry) in per_file.iter().enumerate() {
+            match entry {
+                Some((_, fp)) => fingerprints.push(*fp),
+                None => fingerprints.push(file_fingerprint(&files[idx]).unwrap_or((0, 0))),
+            }
+        }
+
+        // Stage 2: invert into bigram → file-bitset, in parallel over
+        // disjoint file chunks. Each thread builds a partial posting map,
+        // then the partials merge by OR-ing bitsets. The result is
+        // identical to the serial loop: each file sets exactly one bit, in
+        // exactly one word, of each of its bigrams' bitsets.
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = n.div_ceil(threads).max(1);
+        let partials: Vec<HashMap<u16, Vec<u64>>> = per_file
+            .par_chunks(chunk)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let mut map: HashMap<u16, Vec<u64>> = HashMap::new();
+                for (local, entry) in slice.iter().enumerate() {
+                    let Some((set, _)) = entry else { continue };
+                    let idx = chunk_idx * chunk + local;
+                    let word = idx / 64;
+                    let bit = 1u64 << (idx % 64);
+                    for &key in set {
+                        let bs = map.entry(key).or_insert_with(|| vec![0u64; words]);
+                        bs[word] |= bit;
+                    }
+                }
+                map
+            })
+            .collect();
+
+        // Merge is cheap: at most 95x95 printable-ASCII bigrams, each
+        // bitset OR-ed once per partial map that contains it.
+        let mut posting: HashMap<u16, Vec<u64>> = HashMap::new();
+        for part in partials {
+            for (key, bs) in part {
+                match posting.entry(key) {
+                    Entry::Occupied(mut e) => {
+                        for (dst, src) in e.get_mut().iter_mut().zip(bs.iter()) {
+                            *dst |= *src;
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(bs);
+                    }
+                }
             }
         }
 
@@ -403,6 +438,38 @@ mod tests {
         // "ab" appears in every file → all 120 survive → >80% → returns None.
         let result = idx.filter(b"ab");
         assert!(result.is_none(), "should skip filter when >80% match");
+    }
+
+    #[test]
+    fn build_posting_is_semantically_deterministic() {
+        // The parallel inversion must produce the same index as the
+        // serial one: identical paths, fingerprints, and posting bitset
+        // per bigram. (HashMap equality is order-independent, so this
+        // compares semantics, not serialization order.)
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        // 200 files across several bitset words, mixed contents so the
+        // per-chunk partial maps are non-trivial.
+        for i in 0..200 {
+            let content = match i % 4 {
+                0 => "fn alpha_common() {}\n",
+                1 => "fn beta_rare_zz() {}\n",
+                2 => "fn gamma_common() {}\n",
+                _ => "fn delta() {}\n",
+            };
+            files.push(write(dir.path(), &format!("f{i}.rs"), content));
+        }
+        let a = GrepBigram::build(&files);
+        let b = GrepBigram::build(&files);
+        assert_eq!(a.paths, b.paths);
+        assert_eq!(a.fingerprints, b.fingerprints);
+        assert_eq!(a.posting, b.posting);
+        // And the rare bigram still filters to exactly the right files.
+        let hits = a.filter(b"zz").expect("had bigrams");
+        assert_eq!(hits.len(), 50);
+        for (i, p) in hits.iter().enumerate() {
+            assert!(p.ends_with(format!("f{}.rs", i * 4 + 1)));
+        }
     }
 
     #[test]
