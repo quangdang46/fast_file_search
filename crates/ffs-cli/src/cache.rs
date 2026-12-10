@@ -312,7 +312,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::SystemTime;
 
     fn build_index(content: &str, name: &str) -> (tempfile::TempDir, SymbolIndex) {
         let dir = tempfile::tempdir().unwrap();
