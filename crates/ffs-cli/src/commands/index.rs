@@ -40,7 +40,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     let cache = CacheDir::at(root);
     if args.force {
         // Best-effort: drop any prior payload + meta so neither the strict
-        // load nor the stale-load fallback in load_or_build_engine could
+        // load nor the stale-load fallback in load_or_build_engine_readonly could
         // sneak in if a downstream caller invoked it.
         let _ = std::fs::remove_file(cache.symbol_path());
         let _ = std::fs::remove_file(cache.bigram_path());
@@ -85,19 +85,15 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
         forced: args.force,
     };
     super::emit(format, &payload, |p| {
-        let symbol_line = if p.cache_written {
-            format!("Cache: {}\n", p.cache_path)
-        } else {
-            "Cache: write failed\n".to_string()
-        };
-        let bigram_line = if p.bigram_cache_written {
-            format!(
-                "Bigram cache: {} ({} bigrams over {} files)\n",
-                p.bigram_cache_path, p.bigram_count, p.bigram_files
-            )
-        } else {
-            "Bigram cache: write failed\n".to_string()
-        };
+        // `cache_written` / `bigram_cache_written` are always true here: a
+        // failed write returns Err above (F8), so the "write failed"
+        // branches that used to live here were unreachable (N6). The
+        // fields stay in the JSON payload for schema stability.
+        let symbol_line = format!("Cache: {}\n", p.cache_path);
+        let bigram_line = format!(
+            "Bigram cache: {} ({} bigrams over {} files)\n",
+            p.bigram_cache_path, p.bigram_count, p.bigram_files
+        );
         let prefix = if p.forced {
             "Force-rebuilt index. "
         } else {

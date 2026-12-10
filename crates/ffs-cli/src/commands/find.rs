@@ -229,6 +229,14 @@ pub(crate) fn fuzzy_search_matches_opts(
             let run_base = longest_in_order_run(&basename, &needle_lower);
             let run_rel = longest_in_order_run(&rel.to_lowercase(), &needle_lower);
             let min_rel_run = if needle_len <= 2 { needle_len } else { 2 };
+            // Floor (N3): the alignment must cover all but at most one
+            // needle character. Scattered subsequences pass the run check
+            // but align only a few letters (`secret` matching `file with
+            // spaces.txt` on s/e/c/t); genuine typo matches align nearly
+            // the whole needle, transpositions included.
+            if needle_len >= 3 && fuzzy_aligned_len(needle, rel, &config) + 1 < needle_len {
+                return None;
+            }
             if (run_rel >= min_rel_run && (run_base >= 2 || m.score >= score_floor))
                 || run_rel >= min_run
             {
@@ -318,6 +326,16 @@ fn fuzzy_highlight_ranges(path: &str, needle: &str) -> Vec<(u32, u32)> {
         spans.push((ps as u32, (pr + 1) as u32));
     }
     spans
+}
+
+/// Matched-character count of the fuzzy alignment of `needle` against
+/// `haystack` (0 when the matcher finds no alignment). Used as a quality
+/// floor for the fuzzy fallback: genuine typo matches align nearly the
+/// whole needle, while junk matches only scatter a few letters.
+fn fuzzy_aligned_len(needle: &str, haystack: &str, config: &neo_frizbee::Config) -> usize {
+    let mut matches =
+        neo_frizbee::match_list_indices(needle, std::slice::from_ref(&haystack), config);
+    matches.pop().map(|m| m.indices.len()).unwrap_or(0)
 }
 
 fn longest_in_order_run(haystack: &str, needle: &str) -> usize {
@@ -430,6 +448,14 @@ pub(crate) fn fuzzy_search_dir_matches_opts(
             let run_base = longest_in_order_run(&basename, &needle_lower);
             let run_rel = longest_in_order_run(&rel.to_lowercase(), &needle_lower);
             let min_rel_run = if needle_len <= 2 { needle_len } else { 2 };
+            // Floor (N3): the alignment must cover all but at most one
+            // needle character. Scattered subsequences pass the run check
+            // but align only a few letters (`secret` matching `file with
+            // spaces.txt` on s/e/c/t); genuine typo matches align nearly
+            // the whole needle, transpositions included.
+            if needle_len >= 3 && fuzzy_aligned_len(needle, rel, &config) + 1 < needle_len {
+                return None;
+            }
             if (run_rel >= min_rel_run && (run_base >= 2 || m.score >= score_floor))
                 || run_rel >= min_run
             {
@@ -855,5 +881,29 @@ mod tests {
             mode: SearchMode::Directories,
         };
         run(args, root, OutputFormat::Json).unwrap();
+    }
+
+    #[test]
+    fn fuzzy_rejects_scattered_subsequence() {
+        // N3: `secret` shares scattered letters with these names but is not
+        // really in any of them — the fallback must return nothing, not junk.
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        std::fs::write(root.join("file with spaces.txt"), "x").unwrap();
+        std::fs::write(root.join("big_single_line.txt"), "y").unwrap();
+        std::fs::create_dir_all(root.join("deep/nested")).unwrap();
+        std::fs::write(root.join("deep/nested/nested.txt"), "z").unwrap();
+        let hits = fuzzy_search_matches(&[root.to_path_buf()], "secret");
+        assert!(hits.is_empty(), "scattered junk fallback: {hits:?}");
+        // Genuine typo matches still work in the same tree.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.txt"), "w").unwrap();
+        std::fs::write(root.join("big_many_lines.txt"), "v").unwrap();
+        let hits = fuzzy_search_matches(&[root.to_path_buf()], "mian");
+        assert!(!hits.is_empty(), "fuzzy found nothing for mian");
+        assert!(
+            Path::new(&hits[0]).ends_with(Path::new("src").join("main.txt")),
+            "expected src/main.txt first, got: {hits:?}"
+        );
     }
 }

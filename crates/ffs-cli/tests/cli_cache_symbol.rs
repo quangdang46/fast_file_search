@@ -63,13 +63,15 @@ fn ffs_index_writes_cache_and_symbol_reuses_it() {
     assert_eq!(v1["total"].as_u64().unwrap(), 1);
 
     // Cold path with no cache: delete .ffs/, run symbol again. The query
-    // must still succeed (build-on-miss path) and recreate the cache.
+    // must still succeed (build-on-miss path) but must NOT recreate the
+    // cache — read-only queries never write `.ffs/` (N5); run `ffs index`
+    // to warm the cache.
     std::fs::remove_dir_all(tmp.path().join(".ffs")).unwrap();
     let (v2, _) = run(tmp.path(), &["symbol", "alpha"]);
     assert_eq!(v2["total"].as_u64().unwrap(), 1);
     assert!(
-        cache_file.exists(),
-        "symbol command should rewrite cache on miss"
+        !cache_file.exists(),
+        "symbol command must not recreate the cache on a read-only query"
     );
 }
 

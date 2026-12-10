@@ -60,7 +60,7 @@ struct SiblingsOutput {
 }
 
 pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
-    let engine = crate::cache::load_or_build_engine(root);
+    let engine = crate::cache::load_or_build_engine_readonly(root);
 
     let mut definitions = engine.handles.symbols.lookup_exact(&args.name);
     // The symbol index is built with par_iter(), so per-name definition order

@@ -156,7 +156,7 @@ pub fn run(args: Args, root: &Path, format: OutputFormat) -> Result<()> {
     let mut args = args;
     args.hops = args.hops.clamp(1, 5);
 
-    let engine = crate::cache::load_or_build_engine(root);
+    let engine = crate::cache::load_or_build_engine_readonly(root);
 
     let candidates = CandidateFile::collect(root);
 
